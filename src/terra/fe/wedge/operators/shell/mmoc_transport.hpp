@@ -5,11 +5,14 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "communication/shell/communication.hpp"
 #include "fe/wedge/sl/ghost_exchange.hpp"
 #include "fe/wedge/sl/ghosted_geometry.hpp"
+#include "fe/wedge/sl/interpolation_linearisation.hpp"
 #include "fe/wedge/sl/point_location.hpp"
 #include "grid/shell/spherical_shell.hpp"
 #include "linalg/vector_w1.hpp"
@@ -297,32 +300,8 @@ class MMOCTransport
         exchange_.fill( u.grid_data(), u_g_ );
         exchange_.fill( u_old.grid_data(), u_old_g_ );
 
-        ScalarType t_min = std::numeric_limits< ScalarType >::max();
-        ScalarType t_max = std::numeric_limits< ScalarType >::lowest();
-
-        if ( global_limiter )
-        {
-            const auto T_data = T.grid_data();
-            Kokkos::parallel_reduce(
-                "mmoc_global_range",
-                grid::shell::local_domain_md_range_policy_nodes( *domain_ ),
-                KOKKOS_LAMBDA( const int sd, const int x, const int y, const int r, ScalarType& lo, ScalarType& hi ) {
-                    lo = Kokkos::min( lo, T_data( sd, x, y, r ) );
-                    hi = Kokkos::max( hi, T_data( sd, x, y, r ) );
-                },
-                Kokkos::Min< ScalarType >( t_min ),
-                Kokkos::Max< ScalarType >( t_max ) );
-            Kokkos::fence();
-
-            const MPI_Datatype mpi_scalar = terra::mpi::mpi_datatype< ScalarType >();
-            MPI_Allreduce( MPI_IN_PLACE, &t_min, 1, mpi_scalar, MPI_MIN, domain_->comm() );
-            MPI_Allreduce( MPI_IN_PLACE, &t_max, 1, mpi_scalar, MPI_MAX, domain_->comm() );
-        }
-        else
-        {
-            t_min = std::numeric_limits< ScalarType >::lowest();
-            t_max = std::numeric_limits< ScalarType >::max();
-        }
+        ScalarType t_min = 0, t_max = 0;
+        global_range( T, global_limiter, t_min, t_max );
 
         Kokkos::deep_copy( num_escape_locations_, 0 );
 
@@ -356,6 +335,143 @@ class MMOCTransport
         MPI_Allreduce( MPI_IN_PLACE, &escapes, 1, MPI_LONG_LONG, MPI_SUM, domain_->comm() );
         last_escapes_ = escapes;
     }
+
+    /// @brief Range the global limiter clips to: the global range of `T`, or the whole real line if it is off.
+    void global_range( const linalg::VectorW1Scalar< ScalarType >& T,
+                       const bool                                  global_limiter,
+                       ScalarType&                                 t_min,
+                       ScalarType&                                 t_max ) const
+    {
+        t_min = std::numeric_limits< ScalarType >::max();
+        t_max = std::numeric_limits< ScalarType >::lowest();
+
+        if ( global_limiter )
+        {
+            const auto T_data = T.grid_data();
+            Kokkos::parallel_reduce(
+                "mmoc_global_range",
+                grid::shell::local_domain_md_range_policy_nodes( *domain_ ),
+                KOKKOS_LAMBDA( const int sd, const int x, const int y, const int r, ScalarType& lo,
+                               ScalarType& hi ) {
+                    lo = Kokkos::min( lo, T_data( sd, x, y, r ) );
+                    hi = Kokkos::max( hi, T_data( sd, x, y, r ) );
+                },
+                Kokkos::Min< ScalarType >( t_min ),
+                Kokkos::Max< ScalarType >( t_max ) );
+            Kokkos::fence();
+
+            const MPI_Datatype mpi_scalar = terra::mpi::mpi_datatype< ScalarType >();
+            MPI_Allreduce( MPI_IN_PLACE, &t_min, 1, mpi_scalar, MPI_MIN, domain_->comm() );
+            MPI_Allreduce( MPI_IN_PLACE, &t_max, 1, mpi_scalar, MPI_MAX, domain_->comm() );
+        }
+        else
+        {
+            t_min = std::numeric_limits< ScalarType >::lowest();
+            t_max = std::numeric_limits< ScalarType >::max();
+        }
+    }
+
+    /// @brief Largest substep count \ref step_adjoint supports (the trajectory is stored per thread).
+    static constexpr int max_adjoint_substeps = 4;
+
+    /// @brief Transposed linearisation of \ref step (discrete adjoint).
+    ///
+    /// Writing one forward step as \f$ T^* = A(\mathbf{u}, \mathbf{u}_{old}) \, T^n \f$ and given a vector
+    /// \f$ v \f$ (the adjoint of \f$ T^* \f$, consistent on duplicated nodes), this computes
+    /// \f[
+    ///   \bar T = \Big( \frac{\partial T^*}{\partial T^n} \Big)^T v, \qquad
+    ///   \bar{\mathbf{u}} = \Big( \frac{\partial T^*}{\partial \mathbf{u}} \Big)^T v, \qquad
+    ///   \bar{\mathbf{u}}_{old} = \Big( \frac{\partial T^*}{\partial \mathbf{u}_{old}} \Big)^T v,
+    /// \f]
+    /// all assembled (every copy of a duplicated node holds the full sum). `T`, `u`, `u_old`, `dt`, `substeps` and
+    /// `global_limiter` must be those of the forward call: the trajectories are recomputed, not stored.
+    ///
+    /// Every factor of the forward step is transposed exactly: the interface averaging, the per-node foot-point
+    /// evaluation (tensor stencil, Q1 fallback, the cell-range limiter), the ghost exchange, and for the velocities the
+    /// Runge-Kutta trace through the Q1-interpolated velocity and the dependence of the reconstruction on the
+    /// foot point. The step is piecewise smooth -- located cells, stencil windows and active clips switch
+    /// discretely -- and this is the derivative of the piece the forward step was on. Two simplifications:
+    ///   - the global limiter bounds are held fixed (they sit on Dirichlet nodes, whose values do not vary);
+    ///   - for an escaped node only the derivative with respect to \f$ T^n \f$ is kept (see \ref last_escapes).
+    ///
+    /// @param u_bar      if non-null, overwritten with \f$ \bar{\mathbf{u}} \f$
+    /// @param u_old_bar  if non-null, overwritten with \f$ \bar{\mathbf{u}}_{old} \f$; may be the same object as
+    ///                   `u_bar`, which then receives the sum (the derivative for `u == u_old`)
+    void step_adjoint(
+        const linalg::VectorW1Scalar< ScalarType >&   T,
+        const linalg::VectorW1Vec< ScalarType, 3 >&   u,
+        const linalg::VectorW1Vec< ScalarType, 3 >&   u_old,
+        const ScalarType                              dt,
+        const int                                     substeps,
+        const linalg::VectorW1Scalar< ScalarType >&   v,
+        linalg::VectorW1Scalar< ScalarType >&         T_bar,
+        linalg::VectorW1Vec< ScalarType, 3 >*         u_bar,
+        linalg::VectorW1Vec< ScalarType, 3 >*         u_old_bar,
+        const bool                                    global_limiter = true )
+    {
+        util::Timer timer( "mmoc_transport_adjoint" );
+
+        if ( substeps < 1 || substeps > max_adjoint_substeps )
+            throw std::runtime_error( "MMOCTransport::step_adjoint: substeps must be in [1, " +
+                                      std::to_string( max_adjoint_substeps ) + "]" );
+
+        // The adjoint mirrors the forward trace branch by branch: every cell-range limiter (None, Clip,
+        // Q1Fallback) is linearised along the branch the forward evaluation took. A high-order velocity
+        // reconstruction would need its own weights in the reverse Runge-Kutta sweep, so velocities stay Q1.
+        if ( vel_interp_width_ != 2 )
+            throw std::runtime_error( "MMOCTransport::step_adjoint: only Q1 velocity interpolation "
+                                      "(velocity_interpolation_width = 2) is supported" );
+
+        exchange_.fill( T.grid_data(), T_g_ );
+        exchange_.fill( u.grid_data(), u_g_ );
+        exchange_.fill( u_old.grid_data(), u_old_g_ );
+
+        ScalarType t_min = 0, t_max = 0;
+        global_range( T, global_limiter, t_min, t_max );
+
+        const bool want_u = ( u_bar != nullptr ) || ( u_old_bar != nullptr );
+        if ( T_bar_g_.extent( 0 ) == 0 )
+            T_bar_g_ = exchange_.allocate_scalar< ScalarType >( "mmoc_T_bar_ghosted" );
+        if ( want_u && u_bar_g_.comp_[0].extent( 0 ) == 0 )
+        {
+            u_bar_g_     = exchange_.allocate_vec< ScalarType, 3 >( "mmoc_u_bar_ghosted" );
+            u_old_bar_g_ = exchange_.allocate_vec< ScalarType, 3 >( "mmoc_u_old_bar_ghosted" );
+        }
+        Kokkos::deep_copy( T_bar_g_, ScalarType( 0 ) );
+        if ( want_u )
+            for ( int d = 0; d < 3; ++d )
+            {
+                Kokkos::deep_copy( u_bar_g_.comp_[d], ScalarType( 0 ) );
+                Kokkos::deep_copy( u_old_bar_g_.comp_[d], ScalarType( 0 ) );
+            }
+
+        // Aliased outputs: route both contributions into one accumulator.
+        const bool aliased = ( u_bar != nullptr ) && ( u_bar == u_old_bar );
+
+        long long escapes = 0;
+        trace_adjoint( v, dt, substeps, t_min, t_max, want_u, u_bar_g_, aliased ? u_bar_g_ : u_old_bar_g_, escapes );
+
+        exchange_.fill_adjoint( T_bar_g_, T_bar.grid_data() );
+        communication::shell::send_recv( *domain_, T_bar.grid_data(), communication::CommunicationReduction::SUM );
+
+        auto finish_vec = [&]( const grid::Grid4DDataVec< ScalarType, 3 >& acc, linalg::VectorW1Vec< ScalarType, 3 >& out ) {
+            exchange_.fill_adjoint( acc, out.grid_data() );
+            communication::shell::SubdomainNeighborhoodSendRecvBuffer< ScalarType, 3 > sb( *domain_ ), rb( *domain_ );
+            communication::shell::pack_send_and_recv_local_subdomain_boundaries( *domain_, out.grid_data(), sb, rb );
+            communication::shell::unpack_and_reduce_local_subdomain_boundaries( *domain_, out.grid_data(), rb );
+            Kokkos::fence();
+        };
+        if ( u_bar != nullptr )
+            finish_vec( u_bar_g_, *u_bar );
+        if ( u_old_bar != nullptr && !aliased )
+            finish_vec( u_old_bar_g_, *u_old_bar );
+
+        MPI_Allreduce( MPI_IN_PLACE, &escapes, 1, MPI_LONG_LONG, MPI_SUM, domain_->comm() );
+        last_adjoint_escapes_ = escapes;
+    }
+
+    /// @brief Escaped nodes met by the last \ref step_adjoint (their foot-point derivative is dropped).
+    [[nodiscard]] long long last_adjoint_escapes() const { return last_adjoint_escapes_; }
 
     /// @brief Number of subdomains sharing each node: 1 in the interior, more on a seam.
     ///
@@ -714,6 +830,346 @@ class MMOCTransport
         Kokkos::fence();
     }
 
+    /// @internal Adjoint of \ref trace: accumulates into the ghosted `T_bar_g_` (and the two velocity
+    /// accumulators if `want_u`). `T_g_`, `u_g_`, `u_old_g_` must hold the forward inputs. Public for the same
+    /// reason as \ref trace -- use \ref step_adjoint.
+    ///
+    /// Per node it re-traces the characteristic exactly as \ref trace does, storing every Runge-Kutta stage, then
+    ///   1. transposes the foot-point evaluation: T_bar += v W (W the weights of sl::linearise_cubic_scalar), and
+    ///   2. back-propagates d value / d X through the stages (reverse-mode Runge-Kutta): each stage
+    ///      k_s = -[(1 - tau) u(Y_s) + tau u_old(Y_s)] with Y_s = X_start + h sum_l A_sl k_l contributes
+    ///      u_bar_j += -(1 - tau) phi_j(Y_s) k_bar_s and Y_bar_s = (d k_s / d Y_s)^T k_bar_s.
+    /// The reference coordinates of a point in a wedge follow from the cone coordinates mu = A^{-1} X:
+    /// xi = mu_1 / S, eta = mu_2 / S, S = sum_i mu_i, and zeta is affine in S (stages, parametric radius) or in
+    /// |X| (foot point, true radius); a radially clamped coordinate has zero derivative.
+    void trace_adjoint(
+        const linalg::VectorW1Scalar< ScalarType >& v,
+        const ScalarType                            dt,
+        const int                                   substeps,
+        const ScalarType                            t_min,
+        const ScalarType                            t_max,
+        const bool                                  want_u,
+        const grid::Grid4DDataVec< ScalarType, 3 >& u_bar_g,
+        const grid::Grid4DDataVec< ScalarType, 3 >& u_old_bar_g,
+        long long&                                  escapes )
+    {
+        const sl::IndexBounds bounds{ exchange_.num_nodes_lateral_ghosted(),
+                                      exchange_.num_nodes_lateral_ghosted(),
+                                      exchange_.num_nodes_radial_ghosted() };
+
+        const int gw = exchange_.ghost_width();
+
+        const sl::RadialSliceCoords< decltype( coords_g_ ) > lateral{ coords_g_, gw };
+
+        const auto coords_g = coords_g_;
+        const auto radii_g  = radii_g_;
+        const auto T_g      = T_g_;
+        const auto u_g      = u_g_;
+        const auto u_old_g  = u_old_g_;
+        const auto T_bar_g  = T_bar_g_;
+        const auto ub_g     = u_bar_g;
+        const auto ubo_g    = u_old_bar_g;
+        const auto tableau  = tableau_;
+        const auto v_data   = v.grid_data();
+        const auto mult     = multiplicity_;
+
+        const int  n_lat_g     = exchange_.num_nodes_lateral_ghosted();
+        const int  n_rad_g     = exchange_.num_nodes_radial_ghosted();
+        const int  n_lat_owned = exchange_.num_nodes_lateral();
+        const int  n_rad_owned = exchange_.num_nodes_radial();
+        const auto r_min       = r_min_;
+        const auto r_max       = r_max_;
+
+        const int        interp_width = interp_width_;
+        const auto       limiter      = limiter_;
+        const ScalarType h            = dt / static_cast< ScalarType >( substeps );
+        const ScalarType inv_M        = ScalarType( 1 ) / static_cast< ScalarType >( substeps );
+        const int        max_walk     = 4 * gw + 4;
+        const ScalarType eps          = locate_eps_;
+
+        const auto lateral_valid = lateral_valid_;
+        const auto links         = links_;
+
+        constexpr int MS = ButcherTableau< ScalarType >::max_stages;
+        constexpr int MM = max_adjoint_substeps;
+
+        Kokkos::parallel_reduce(
+            "mmoc_trace_characteristics_adjoint",
+            grid::shell::local_domain_md_range_policy_nodes( *domain_ ),
+            KOKKOS_LAMBDA( const int sd, const int x, const int y, const int r, long long& esc ) {
+                // Transpose of the interface average: each copy of a shared node received 1/m of the adjoint.
+                const ScalarType vbar = v_data( sd, x, y, r ) / mult( sd, x, y, r );
+
+                const int gx = sl::to_ghosted_index( x, gw );
+                const int gy = sl::to_ghosted_index( y, gw );
+                const int gr = sl::to_ghosted_index( r, gw );
+
+                Vec3 p;
+                for ( int d = 0; d < 3; ++d )
+                    p( d ) = coords_g( sd, gx, gy, gr, d );
+
+                Vec3 X = p * radii_g( sd, gr );
+
+                // --- forward re-trace, identical to trace() -------------------------------------------------
+                sl::StencilBounds stencil{ { gw, n_lat_g - 1 - gw },
+                                           { gw, n_lat_g - 1 - gw },
+                                           { 0, n_rad_g - 1 } };
+                {
+                    const ScalarType r_tol = ScalarType( 1e-12 ) * r_max;
+                    while ( stencil.r.lo < stencil.r.hi && radii_g( sd, stencil.r.lo ) < r_min - r_tol )
+                        ++stencil.r.lo;
+                    while ( stencil.r.hi > stencil.r.lo && radii_g( sd, stencil.r.hi ) > r_max + r_tol )
+                        --stencil.r.hi;
+                }
+
+                sl::WedgeCell cell{ sl::to_ghosted_index( Kokkos::min( x, n_lat_owned - 2 ), gw ),
+                                    sl::to_ghosted_index( Kokkos::min( y, n_lat_owned - 2 ), gw ),
+                                    sl::to_ghosted_index( Kokkos::min( r, n_rad_owned - 2 ), gw ),
+                                    0 };
+
+                Vec3          st_Y[MM][MS];
+                sl::WedgeCell st_cell[MM][MS];
+                ScalarType    st_xi[MM][MS], st_eta[MM][MS], st_zeta[MM][MS], st_tau[MM][MS];
+                bool          st_clamped[MM][MS];
+
+                bool escaped = false;
+
+                for ( int m = 0; m < substeps && !escaped; ++m )
+                {
+                    Vec3       kv[MS];
+                    const Vec3 X_start = X;
+
+                    for ( int s = 0; s < tableau.stages; ++s )
+                    {
+                        Vec3 Y = X_start;
+                        for ( int l = 0; l < s; ++l )
+                            Y = Y + kv[l] * ( h * tableau.A[s][l] );
+
+                        const auto res = sl::locate_point(
+                            Y, sd, cell, lateral, radii_g, bounds, max_walk, eps,
+                            /*clamp_radially=*/true, r_min, r_max, lateral_valid );
+
+                        if ( !res.found )
+                        {
+                            escaped = true;
+                            break;
+                        }
+                        cell = res.cell;
+
+                        const auto u_new_s =
+                            sl::evaluate_q1_vec< ScalarType, 3 >( u_g, sd, res.cell, res.xi, res.eta, res.zeta );
+                        const auto u_old_s = sl::evaluate_q1_vec< ScalarType, 3 >(
+                            u_old_g, sd, res.cell, res.xi, res.eta, res.zeta );
+
+                        const ScalarType tau = ( static_cast< ScalarType >( m ) + tableau.c[s] ) * inv_M;
+
+                        for ( int d = 0; d < 3; ++d )
+                            kv[s]( d ) = -( ( ScalarType( 1 ) - tau ) * u_new_s( d ) + tau * u_old_s( d ) );
+
+                        st_Y[m][s]       = Y;
+                        st_cell[m][s]    = res.cell;
+                        st_xi[m][s]      = res.xi;
+                        st_eta[m][s]     = res.eta;
+                        st_zeta[m][s]    = res.zeta;
+                        st_tau[m][s]     = tau;
+                        st_clamped[m][s] = res.clamped_radially;
+                    }
+
+                    if ( escaped )
+                        break;
+
+                    Vec3 X_next = X_start;
+                    for ( int s = 0; s < tableau.stages; ++s )
+                        X_next = X_next + kv[s] * ( h * tableau.b[s] );
+                    X = X_next;
+                }
+
+                // T_bar += vbar W, and the derivatives of the value with respect to (xi, eta, zeta).
+                auto scatter_T = [&]( const sl::ScalarLinearisation< ScalarType >& lin, ScalarType& g_xi,
+                                      ScalarType& g_eta, ScalarType& g_zeta ) {
+                    const int esd = lin.subdomain;
+                    lin.for_each( [&]( const int i, const int j, const int k, const ScalarType w,
+                                       const ScalarType d_xi, const ScalarType d_eta, const ScalarType d_zeta ) {
+                        Kokkos::atomic_add( &T_bar_g( esd, i, j, k ), vbar * w );
+                        const ScalarType f = T_g( esd, i, j, k );
+                        g_xi += d_xi * f;
+                        g_eta += d_eta * f;
+                        g_zeta += d_zeta * f;
+                    } );
+                };
+
+                // Columns of A^{-1} for the lateral triangle of `c`: mu(e_d), since mu is linear in X.
+                auto inverse_cone_matrix = [&]( const sl::WedgeCell& c, ScalarType ( &Ainv )[3][3] ) {
+                    for ( int d = 0; d < 3; ++d )
+                    {
+                        Vec3 e;
+                        for ( int k = 0; k < 3; ++k )
+                            e( k ) = ( k == d ) ? ScalarType( 1 ) : ScalarType( 0 );
+                        Vec3 col;
+                        sl::wedge_lateral_cone_coords( e, sd, c, lateral, col );
+                        for ( int i = 0; i < 3; ++i )
+                            Ainv[i][d] = col( i );
+                    }
+                };
+
+                if ( !escaped )
+                {
+                    const auto res = sl::locate_point(
+                        X, sd, cell, lateral, radii_g, bounds, max_walk, eps,
+                        /*clamp_radially=*/true, r_min, r_max, lateral_valid );
+
+                    if ( res.found )
+                    {
+                        int           ev_sd   = sd;
+                        sl::WedgeCell ev_cell = res.cell;
+                        ScalarType    ev_zeta = res.zeta;
+                        sl::canonicalise_lateral_cell< ScalarType >( ev_sd, ev_cell, links, bounds );
+                        sl::canonicalise_lateral_cell< ScalarType >( ev_sd, ev_cell, links, bounds );
+                        const auto ev_stencil = sl::widen_across_internal_seams( stencil, ev_sd, links );
+                        sl::radial_coords_from_radius( ev_sd, X.norm(), radii_g, n_rad_g - 1, r_min, r_max,
+                                                       ev_cell.r, ev_zeta );
+
+                        sl::ScalarLinearisation< ScalarType > lin;
+                        sl::linearise_cubic_scalar( T_g, ev_sd, ev_cell, res.xi, res.eta, ev_zeta, radii_g, ev_stencil,
+                                                    lateral_valid, limiter, interp_width, lin );
+
+                        // Global limiter active: the value is a bound, held fixed.
+                        if ( lin.value < t_min || lin.value > t_max )
+                            return;
+
+                        ScalarType g_xi = 0, g_eta = 0, g_zeta = 0;
+                        scatter_T( lin, g_xi, g_eta, g_zeta );
+
+                        if ( !want_u )
+                            return;
+
+                        // --- d value / d X at the foot point ---------------------------------------------------
+                        Vec3 X_bar;
+                        {
+                            ScalarType Ainv[3][3];
+                            inverse_cone_matrix( res.cell, Ainv );
+                            ScalarType S = 0;
+                            for ( int i = 0; i < 3; ++i )
+                                for ( int d = 0; d < 3; ++d )
+                                    S += Ainv[i][d] * X( d );
+
+                            const ScalarType rX       = X.norm();
+                            const bool       r_clamp  = rX < r_min || rX > r_max;
+                            const ScalarType r1       = radii_g( ev_sd, ev_cell.r );
+                            const ScalarType r2       = radii_g( ev_sd, ev_cell.r + 1 );
+                            const ScalarType dzeta_dr = ScalarType( 2 ) / ( r2 - r1 );
+
+                            for ( int d = 0; d < 3; ++d )
+                            {
+                                const ScalarType s_d   = Ainv[0][d] + Ainv[1][d] + Ainv[2][d];
+                                const ScalarType dxi   = ( Ainv[1][d] - res.xi * s_d ) / S;
+                                const ScalarType deta  = ( Ainv[2][d] - res.eta * s_d ) / S;
+                                const ScalarType dzeta = r_clamp ? ScalarType( 0 ) : dzeta_dr * X( d ) / rX;
+                                X_bar( d )             = vbar * ( g_xi * dxi + g_eta * deta + g_zeta * dzeta );
+                            }
+                        }
+
+                        // --- reverse-mode Runge-Kutta through the stored stages -------------------------------------
+                        for ( int m = substeps - 1; m >= 0; --m )
+                        {
+                            Vec3 k_bar[MS];
+                            for ( int s = 0; s < tableau.stages; ++s )
+                                k_bar[s] = X_bar * ( h * tableau.b[s] );
+                            Vec3 X_start_bar = X_bar;
+
+                            for ( int s = tableau.stages - 1; s >= 0; --s )
+                            {
+                                const sl::WedgeCell& c   = st_cell[m][s];
+                                const ScalarType     xi  = st_xi[m][s];
+                                const ScalarType     eta = st_eta[m][s];
+                                const ScalarType     zt  = st_zeta[m][s];
+                                const ScalarType     tau = st_tau[m][s];
+
+                                ScalarType Ainv[3][3];
+                                inverse_cone_matrix( c, Ainv );
+                                ScalarType S = 0;
+                                for ( int i = 0; i < 3; ++i )
+                                    for ( int d = 0; d < 3; ++d )
+                                        S += Ainv[i][d] * st_Y[m][s]( d );
+                                const ScalarType r1 = radii_g( sd, c.r );
+                                const ScalarType r2 = radii_g( sd, c.r + 1 );
+
+                                ScalarType dxi_dY[3], deta_dY[3], dzeta_dY[3];
+                                for ( int d = 0; d < 3; ++d )
+                                {
+                                    const ScalarType s_d = Ainv[0][d] + Ainv[1][d] + Ainv[2][d];
+                                    dxi_dY[d]            = ( Ainv[1][d] - xi * s_d ) / S;
+                                    deta_dY[d]           = ( Ainv[2][d] - eta * s_d ) / S;
+                                    dzeta_dY[d] = st_clamped[m][s] ? ScalarType( 0 ) : ScalarType( 2 ) * s_d / ( r2 - r1 );
+                                }
+
+                                int nx[3], ny[3];
+                                sl::wedge_lateral_node_indices( c, nx, ny );
+
+                                Vec3 Y_bar;
+                                for ( int d = 0; d < 3; ++d )
+                                    Y_bar( d ) = 0;
+
+                                for ( int j = 0; j < num_nodes_per_wedge; ++j )
+                                {
+                                    const ScalarType nl  = shape_lat( j, xi, eta );
+                                    const ScalarType nrd = shape_rad( j, zt );
+                                    const ScalarType phi = nl * nrd;
+                                    const ScalarType dphi_dxi   = grad_shape_lat_xi< ScalarType >( j ) * nrd;
+                                    const ScalarType dphi_deta  = grad_shape_lat_eta< ScalarType >( j ) * nrd;
+                                    const ScalarType dphi_dzeta = nl * grad_shape_rad< ScalarType >( j );
+
+                                    const int ix = nx[j % 3], iy = ny[j % 3], ir = c.r + j / 3;
+
+                                    ScalarType u_dot_kbar = 0;
+                                    for ( int d = 0; d < 3; ++d )
+                                    {
+                                        const ScalarType uc = ( ScalarType( 1 ) - tau ) * u_g( sd, ix, iy, ir, d ) +
+                                                              tau * u_old_g( sd, ix, iy, ir, d );
+                                        u_dot_kbar += uc * k_bar[s]( d );
+                                        Kokkos::atomic_add( &ub_g( sd, ix, iy, ir, d ),
+                                                            -( ScalarType( 1 ) - tau ) * phi * k_bar[s]( d ) );
+                                        Kokkos::atomic_add( &ubo_g( sd, ix, iy, ir, d ), -tau * phi * k_bar[s]( d ) );
+                                    }
+                                    for ( int d = 0; d < 3; ++d )
+                                        Y_bar( d ) -= u_dot_kbar * ( dphi_dxi * dxi_dY[d] + dphi_deta * deta_dY[d] +
+                                                                     dphi_dzeta * dzeta_dY[d] );
+                                }
+
+                                for ( int l = 0; l < s; ++l )
+                                    k_bar[l] = k_bar[l] + Y_bar * ( h * tableau.A[s][l] );
+                                X_start_bar = X_start_bar + Y_bar;
+                            }
+                            X_bar = X_start_bar;
+                        }
+                        return;
+                    }
+                }
+
+                // Escaped: the fallback evaluation of trace(); only its T-derivative is kept.
+                {
+                    ScalarType xi = 0, eta = 0, zeta = 0;
+                    sl::clamp_to_wedge( X, sd, cell, lateral, radii_g, xi, eta, zeta );
+
+                    sl::WedgeCell ev_cell = cell;
+                    sl::radial_coords_from_radius( sd, X.norm(), radii_g, n_rad_g - 1, r_min, r_max,
+                                                   ev_cell.r, zeta );
+
+                    sl::ScalarLinearisation< ScalarType > lin;
+                    sl::linearise_cubic_scalar( T_g, sd, ev_cell, xi, eta, zeta, radii_g, stencil, lateral_valid,
+                                                limiter, interp_width, lin );
+                    if ( !( lin.value < t_min || lin.value > t_max ) )
+                    {
+                        ScalarType g_xi = 0, g_eta = 0, g_zeta = 0;
+                        scatter_T( lin, g_xi, g_eta, g_zeta );
+                    }
+                }
+                esc += 1;
+            },
+            escapes );
+        Kokkos::fence();
+    }
+
   private:
     const grid::shell::DistributedDomain*             domain_ = nullptr;
     grid::Grid4DDataScalar< grid::NodeOwnershipFlag > ownership_mask_;
@@ -733,7 +1189,13 @@ class MMOCTransport
     grid::Grid4DDataVec< ScalarType, 3 > u_old_g_;
     grid::Grid4DDataScalar< ScalarType > T_new_;
 
+    // Ghosted accumulators of step_adjoint, allocated on first use.
+    grid::Grid4DDataScalar< ScalarType > T_bar_g_;
+    grid::Grid4DDataVec< ScalarType, 3 > u_bar_g_;
+    grid::Grid4DDataVec< ScalarType, 3 > u_old_bar_g_;
+
     long long last_escapes_ = 0;
+    long long last_adjoint_escapes_ = 0;
 
     /// Nodes per direction the foot-point reconstruction asks for; see sl::stencil_window for the ladder it
     /// steps down when a centred window of this width does not fit.

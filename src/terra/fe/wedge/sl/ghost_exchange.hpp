@@ -213,6 +213,114 @@ void unpack_ghost_plane(
         } );
 }
 
+/// @brief Transpose of \ref unpack_ghost_plane: moves our ghost plane at `face` into `buffer` (same layout) and
+///        zeroes it there.
+template < typename FieldView, typename BufferView >
+void extract_and_zero_ghost_plane(
+    const FieldView&              field,
+    const int                     subdomain,
+    const grid::BoundaryFace      face,
+    const grid::BoundaryDirection d0,
+    const grid::BoundaryDirection d1,
+    const BufferView&             buffer,
+    const int                     n0,
+    const int                     n1,
+    const int                     num_lat_ghosted,
+    const int                     num_rad_ghosted,
+    const int                     depth,
+    const int                     ghost_width,
+    const size_t                  buffer_offset )
+{
+    constexpr int vec_dim = detail::view_vec_dim< FieldView >::value;
+
+    const auto px = grid::boundary_position_from_boundary_type_x( face );
+    const auto py = grid::boundary_position_from_boundary_type_y( face );
+    const auto pr = grid::boundary_position_from_boundary_type_r( face );
+
+    Kokkos::parallel_for(
+        "sl_ghost_unpack_adjoint",
+        Kokkos::MDRangePolicy< Kokkos::Rank< 2 > >( { 0, 0 }, { n0, n1 } ),
+        KOKKOS_LAMBDA( const int i, const int j ) {
+            int x = 0, y = 0, r = 0;
+            if ( px != grid::BoundaryPosition::PV )
+            {
+                x = detail::ghost_plane_index( px, num_lat_ghosted, depth, ghost_width );
+                y = detail::varying_index( i, num_lat_ghosted, d0 );
+                r = detail::varying_index( j, num_rad_ghosted, d1 );
+            }
+            else if ( py != grid::BoundaryPosition::PV )
+            {
+                x = detail::varying_index( i, num_lat_ghosted, d0 );
+                y = detail::ghost_plane_index( py, num_lat_ghosted, depth, ghost_width );
+                r = detail::varying_index( j, num_rad_ghosted, d1 );
+            }
+            else
+            {
+                x = detail::varying_index( i, num_lat_ghosted, d0 );
+                y = detail::varying_index( j, num_lat_ghosted, d1 );
+                r = detail::ghost_plane_index( pr, num_rad_ghosted, depth, ghost_width );
+            }
+
+            for ( int d = 0; d < vec_dim; ++d )
+            {
+                auto& e = detail::view_element( field, subdomain, x, y, r, d );
+                buffer( buffer_offset + ( static_cast< size_t >( i ) * n1 + j ) * vec_dim + d ) = e;
+                e = 0;
+            }
+        } );
+}
+
+/// @brief Transpose of \ref pack_face_plane: adds `buffer` onto the depth-`depth` plane at `face`.
+template < typename FieldView, typename BufferView >
+void add_face_plane(
+    const FieldView&         field,
+    const int                subdomain,
+    const grid::BoundaryFace face,
+    const BufferView&        buffer,
+    const int                n0,
+    const int                n1,
+    const int                num_lat_ghosted,
+    const int                num_rad_ghosted,
+    const int                depth,
+    const int                ghost_width,
+    const size_t             buffer_offset )
+{
+    constexpr int vec_dim = detail::view_vec_dim< FieldView >::value;
+
+    const auto px = grid::boundary_position_from_boundary_type_x( face );
+    const auto py = grid::boundary_position_from_boundary_type_y( face );
+    const auto pr = grid::boundary_position_from_boundary_type_r( face );
+
+    Kokkos::parallel_for(
+        "sl_ghost_pack_adjoint",
+        Kokkos::MDRangePolicy< Kokkos::Rank< 2 > >( { 0, 0 }, { n0, n1 } ),
+        KOKKOS_LAMBDA( const int i, const int j ) {
+            int x = 0, y = 0, r = 0;
+            if ( px != grid::BoundaryPosition::PV )
+            {
+                x = detail::depth_plane_index( px, num_lat_ghosted, depth, ghost_width );
+                y = i;
+                r = j;
+            }
+            else if ( py != grid::BoundaryPosition::PV )
+            {
+                x = i;
+                y = detail::depth_plane_index( py, num_lat_ghosted, depth, ghost_width );
+                r = j;
+            }
+            else
+            {
+                x = i;
+                y = j;
+                r = detail::depth_plane_index( pr, num_rad_ghosted, depth, ghost_width );
+            }
+
+            for ( int d = 0; d < vec_dim; ++d )
+                detail::view_element( field, subdomain, x, y, r, d ) +=
+                    buffer( buffer_offset + ( static_cast< size_t >( i ) * n1 + j ) * vec_dim + d );
+        } );
+}
+
 /// @brief Precomputed plan for filling the ghost layers of Q1 subdomain fields.
 ///
 /// Construct once per domain and reuse for every field and every timestep.
@@ -353,6 +461,46 @@ class GhostExchange
     {
         copy_interior( src, dst );
         exchange( dst );
+    }
+
+    /// @brief Transpose of \ref exchange: accumulates the ghost entries of `field` onto the neighbour nodes they
+    ///        were copied from, and zeroes them.
+    ///
+    /// Each pass of \ref exchange overwrites ghost planes with copies of a neighbour's depth planes, reading all
+    /// planes before writing any. Its transpose therefore first moves every written ghost plane out (in reverse
+    /// link order, so that an entry written by two links in one pass is credited once, to the last writer) and
+    /// then adds the moved values onto the planes they were packed from. The passes run in reverse order.
+    template < typename FieldView >
+    void exchange_adjoint( const FieldView& field ) const
+    {
+        exchange_pass_adjoint( field, /*radial=*/true );
+        exchange_pass_adjoint( field, /*radial=*/false );
+        exchange_pass_adjoint( field, /*radial=*/false );
+    }
+
+    /// @brief Transpose of \ref fill: `dst` (owned layout) <- interior of `exchange_adjoint( src )`.
+    ///
+    /// `src` is modified. Duplicated interface nodes receive only the contributions read through their own
+    /// subdomain's copy; sum over the copies (an additive shell exchange) to obtain the full transpose.
+    template < typename GhostedView, typename OwnedView >
+    void fill_adjoint( const GhostedView& src, const OwnedView& dst ) const
+    {
+        exchange_adjoint( src );
+
+        constexpr int vec_dim = detail::view_vec_dim< GhostedView >::value;
+        const int     gw      = ghost_width_;
+        Kokkos::parallel_for(
+            "sl_ghost_copy_interior_adjoint",
+            Kokkos::MDRangePolicy< Kokkos::Rank< 4 > >( { 0, 0, 0, 0 },
+                                                        { num_subdomains_, num_lat_, num_lat_, num_rad_ } ),
+            KOKKOS_LAMBDA( const int sd, const int x, const int y, const int r ) {
+                for ( int d = 0; d < vec_dim; ++d )
+                {
+                    detail::view_element( dst, sd, x, y, r, d ) = detail::view_element(
+                        src, sd, to_ghosted_index( x, gw ), to_ghosted_index( y, gw ), to_ghosted_index( r, gw ), d );
+                }
+            } );
+        Kokkos::fence();
     }
 
   private:
@@ -591,6 +739,90 @@ class GhostExchange
                     d,
                     ghost_width_,
                     ( d - 1 ) * plane );
+        }
+        Kokkos::fence();
+    }
+
+    /// Transpose of one \ref exchange_pass.
+    template < typename FieldView >
+    void exchange_pass_adjoint( const FieldView& field, const bool radial ) const
+    {
+        using ScalarType      = typename FieldView::value_type;
+        constexpr int vec_dim = detail::view_vec_dim< FieldView >::value;
+
+        std::vector< const Link* > active;
+        for ( const auto& link : links_ )
+        {
+            if ( link.radial == radial )
+                active.push_back( &link );
+        }
+        if ( active.empty() )
+            return;
+
+        // 1. Move the written ghost planes out, last writer first.
+        std::vector< Kokkos::View< ScalarType* > > ghost_buffers( active.size() );
+        for ( size_t ii = active.size(); ii-- > 0; )
+        {
+            const Link&  link  = *active[ii];
+            const size_t plane = static_cast< size_t >( link.buf_n0 ) * link.buf_n1 * vec_dim;
+            ghost_buffers[ii]  = Kokkos::View< ScalarType* >(
+                Kokkos::view_alloc( "sl_ghost_adj", Kokkos::WithoutInitializing ), plane * ghost_width_ );
+            for ( int d = 1; d <= ghost_width_; ++d )
+                extract_and_zero_ghost_plane( field, link.my_sd, link.my_face, link.d0, link.d1, ghost_buffers[ii],
+                                              link.buf_n0, link.buf_n1, num_lat_ghost_, num_rad_ghost_, d, ghost_width_,
+                                              ( d - 1 ) * plane );
+        }
+        Kokkos::fence();
+
+        // 2. Return them to where they were packed. A local link's ghost plane came from the neighbour's depth
+        //    planes; a remote link's from the peer, which receives our buffer and adds it there, while the peer's
+        //    buffer for us lands on our own depth planes. Tags: the reverse of the forward message.
+        std::vector< MPI_Request >                                   requests;
+        std::vector< Kokkos::View< ScalarType*, Kokkos::HostSpace > > host_send( active.size() ),
+            host_recv( active.size() );
+        for ( size_t i = 0; i < active.size(); ++i )
+        {
+            const Link& link = *active[i];
+            if ( link.nb_local_sd >= 0 )
+                continue;
+            const size_t n = ghost_buffers[i].extent( 0 );
+            host_send[i]   = Kokkos::View< ScalarType*, Kokkos::HostSpace >(
+                Kokkos::view_alloc( "sl_ghost_adj_send_h", Kokkos::WithoutInitializing ), n );
+            host_recv[i]   = Kokkos::View< ScalarType*, Kokkos::HostSpace >(
+                Kokkos::view_alloc( "sl_ghost_adj_recv_h", Kokkos::WithoutInitializing ), n );
+            Kokkos::deep_copy( host_send[i], ghost_buffers[i] );
+
+            MPI_Request req_recv, req_send;
+            MPI_Irecv( host_recv[i].data(), static_cast< int >( n ), mpi_type< ScalarType >(), link.nb_rank,
+                       link.send_tag, comm_, &req_recv );
+            MPI_Isend( host_send[i].data(), static_cast< int >( n ), mpi_type< ScalarType >(), link.nb_rank,
+                       link.recv_tag, comm_, &req_send );
+            requests.push_back( req_recv );
+            requests.push_back( req_send );
+        }
+        if ( !requests.empty() )
+            MPI_Waitall( static_cast< int >( requests.size() ), requests.data(), MPI_STATUSES_IGNORE );
+
+        for ( size_t i = 0; i < active.size(); ++i )
+        {
+            const Link&  link  = *active[i];
+            const size_t plane = static_cast< size_t >( link.buf_n0 ) * link.buf_n1 * vec_dim;
+            if ( link.nb_local_sd >= 0 )
+            {
+                for ( int d = 1; d <= ghost_width_; ++d )
+                    add_face_plane( field, link.nb_local_sd, link.nb_face, ghost_buffers[i], link.buf_n0,
+                                    link.buf_n1, num_lat_ghost_, num_rad_ghost_, d, ghost_width_, ( d - 1 ) * plane );
+            }
+            else
+            {
+                Kokkos::View< ScalarType* > recv( Kokkos::view_alloc( "sl_ghost_adj_recv", Kokkos::WithoutInitializing ),
+                                                  host_recv[i].extent( 0 ) );
+                Kokkos::deep_copy( recv, host_recv[i] );
+                for ( int d = 1; d <= ghost_width_; ++d )
+                    add_face_plane( field, link.my_sd, link.my_face, recv, link.buf_n0, link.buf_n1,
+                                    num_lat_ghost_, num_rad_ghost_, d, ghost_width_, ( d - 1 ) * plane );
+                Kokkos::fence(); // recv goes out of scope
+            }
         }
         Kokkos::fence();
     }
