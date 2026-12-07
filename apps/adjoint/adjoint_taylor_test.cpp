@@ -27,7 +27,12 @@
 ///
 /// --mmoc 1: the forward energy step is the MMOC step of the mantle-circulation app (MMOCSolver): transport along the
 ///           characteristics of u^n (MMOCTransport), then the implicit Galerkin diffusion solve (M + dt K) T^{n+1} =
-///           M T*. The adjoint is unchanged (transposed implicit step), so it is not the adjoint of this forward model.
+///           M T* with T* = A(u^n) T^n.
+///   --mmoc-adjoint 1 (default): the adjoint of that step, y = D^{-1} lambda^{n+1}, lambda^n = A^T M y, and with
+///                    --adjoint-stokes 1 the velocity sensitivity (dA T^n / du)^T M y (MMOCTransport::step_adjoint).
+///   --mmoc-adjoint 0: the SUPG adjoint as before (not the adjoint of the MMOC forward model).
+///   --check-mmoc-adjoint 1: before the adjoint run, compare step_adjoint with central differences of one MMOC
+///                    step (with respect to T^n and to u^n) at the middle of the base trajectory.
 
 #include <cmath>
 #include <cstdio>
@@ -109,6 +114,11 @@ struct Parameters
     int    adjoint_stokes = 0;     // 1: include the buoyancy feedback (adjoint Stokes solve per step)
     int    supg           = 1;     // 0: pure Galerkin energy step (then the coupled adjoint is exact)
     int    mmoc           = 0;     // 1: forward energy step = MMOC transport + implicit Galerkin diffusion
+    int    mmoc_adjoint   = 1;     // with --mmoc 1: 1 = adjoint of the MMOC step, 0 = SUPG adjoint
+    double ic_lon_offset  = 0;     // degrees: rotates the initial condition about z (breaks seam symmetry)
+    int    check_mmoc_adj = 0;     // 1: finite-difference check of MMOCTransport::step_adjoint
+    int    mmoc_interp_w  = 6;     // MMOC stencil nodes per direction: 2 = Q1, 4 = cubic, 6 = quintic
+    std::string mmoc_limiter = "clip"; // MMOC cell-range limiter: clip, q1fallback or none
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -117,16 +127,20 @@ struct Parameters
 
 /// Reference initial condition: conductive profile plus Y_3^2 / 10, clipped to [0, 1].
 void initial_temperature( const DistributedDomain& domain, const Grid3DDataVec< Real, 3 >& coords,
-                          const Grid2DDataScalar< Real >& radii, VectorW1Scalar< Real >& T, Real r_min, Real r_max )
+                          const Grid2DDataScalar< Real >& radii, VectorW1Scalar< Real >& T, Real r_min, Real r_max,
+                          Real lon_offset_deg = 0 )
 {
     auto       data = T.grid_data();
     const Real c32  = std::sqrt( 105.0 / ( 16.0 * M_PI ) );
+    // Rotating the pattern about z moves its mirror planes (lon 0/90/180/270) off the meridional diamond seams.
+    const Real ca = std::cos( lon_offset_deg * M_PI / 180.0 ), sa = std::sin( lon_offset_deg * M_PI / 180.0 );
     Kokkos::parallel_for(
         "init_T", local_domain_md_range_policy_nodes( domain ), KOKKOS_LAMBDA( int s, int x, int y, int r ) {
             const auto p  = grid::shell::coords( s, x, y, r, coords, radii );
             const Real rr = p.norm();
             // real spherical harmonic l = 3, m = 2:  c * z (x^2 - y^2) / r^3
-            const Real y32 = c32 * p( 2 ) * ( p( 0 ) * p( 0 ) - p( 1 ) * p( 1 ) ) / ( rr * rr * rr );
+            const Real px  = ca * p( 0 ) + sa * p( 1 ), py = -sa * p( 0 ) + ca * p( 1 );
+            const Real y32 = c32 * p( 2 ) * ( px * px - py * py ) / ( rr * rr * rr );
             const Real ref = ( r_max - rr ) / ( r_max - r_min );
             data( s, x, y, r ) = Kokkos::min( Real( 1 ), Kokkos::max( Real( 0 ), ref + y32 / 10.0 ) );
         } );
@@ -501,7 +515,13 @@ int run( const Parameters& prm )
     D_neu_diag.set_supg_enabled( false );
     std::optional< fe::wedge::operators::shell::MMOCTransport< Real > > mmoc;
     if ( prm.mmoc )
-        mmoc.emplace( dom, owner[vl] ); // RK4 tracing, quintic reconstruction (the app's settings)
+        mmoc.emplace( dom,
+                      owner[vl],
+                      fe::wedge::operators::shell::MMOCTransportOptions{
+                          .interpolation_width = prm.mmoc_interp_w,
+                          .limiter             = prm.mmoc_limiter == "q1fallback" ? fe::wedge::sl::CellRangeLimiter::Q1Fallback :
+                                                 prm.mmoc_limiter == "none"       ? fe::wedge::sl::CellRangeLimiter::None :
+                                                                                    fe::wedge::sl::CellRangeLimiter::Clip } );
 
     /// T <- E(vel) T : one implicit step with T = 1 / 0 imposed at CMB / surface.
     /// --mmoc 1: T <- D^-1 M A(vel) T, A the MMOC transport with u^n held over the step, D = M + dt K.
@@ -513,7 +533,17 @@ int run( const Parameters& prm )
         Energy& L_diag = prm.mmoc ? D_neu_diag : E_neu_diag;
         linalg::apply( M, T, rhs );
         fe::strong_algebraic_dirichlet_enforcement_poisson_like( L_neu, L_diag, g_bc, tmp, rhs, bmask[vl], BOUNDARY );
-        linalg::solvers::solve( bicg, L, T, rhs );
+        if ( prm.mmoc )
+        {
+            // D = M + dt K is SPD: CG. Starting from the transported T the initial residual is only the diffusion
+            // increment, so a relative tolerance alone can sit below round-off; stop at 1e-14 |rhs| as well.
+            const Real abs_tol = 1e-14 * std::sqrt( linalg::dot( rhs, rhs ) );
+            linalg::solvers::PCG< Energy > cg(
+                linalg::solvers::IterativeSolverParameters{ 500, prm.energy_tol, abs_tol }, table, bicg_tmp );
+            linalg::solvers::solve( cg, L, T, rhs );
+        }
+        else
+            linalg::solvers::solve( bicg, L, T, rhs );
         table->clear();
     };
 
@@ -521,21 +551,49 @@ int run( const Parameters& prm )
     VectorW1Scalar< Real > y( "y", dom, owner[vl] );
     VectorW1Vec< Real >    w_sens( "w_sens", dom, owner[vl] ), Mphi( "Mphi", dom, owner[vl] );
     VectorW1Scalar< Real > feedback( "feedback", dom, owner[vl] );
+    const bool mmoc_adjoint = prm.mmoc && prm.mmoc_adjoint;
+    VectorW1Scalar< Real > My( "My", dom, owner[vl] );
+    long long              adjoint_escapes = 0;
     /// One backward step n: lambda^n = M y + [adjoint Stokes feedback], y = L_n^{-T} lambda^{n+1}.
-    /// T_new = T^{n+1}; vel must hold u^n.
-    auto adjoint_step = [&]( VectorW1Scalar< Real >& lambda, const VectorW1Scalar< Real >& T_new ) {
+    /// MMOC: lambda^n = A_n^T M y + [feedback], y = D^{-1} lambda^{n+1}, A_n the transport of step n.
+    /// T_old = T^n, T_new = T^{n+1}; vel must hold u^n.
+    auto adjoint_step = [&]( VectorW1Scalar< Real >& lambda, const VectorW1Scalar< Real >& T_old,
+                             const VectorW1Scalar< Real >& T_new ) {
         zero_on_boundary( lambda, bmask[vl] );
-        E.set_transposed( true );
         linalg::assign( y, 0.0 );
-        linalg::solvers::solve( bicg, E, y, lambda );
-        E.set_transposed( false );
+        if ( mmoc_adjoint )
+        {
+            // D = M + dt K with Dirichlet rows and columns eliminated: symmetric, so D^{-T} = D^{-1}.
+            linalg::solvers::PCG< Energy > cg( linalg::solvers::IterativeSolverParameters{ 500, prm.energy_tol, 1e-30 },
+                                               table, bicg_tmp );
+            linalg::solvers::solve( cg, D, y, lambda );
+        }
+        else
+        {
+            E.set_transposed( true );
+            linalg::solvers::solve( bicg, E, y, lambda );
+            E.set_transposed( false );
+        }
         zero_on_boundary( y, bmask[vl] );
-        linalg::apply( M, y, lambda );
+        if ( mmoc_adjoint )
+        {
+            // The full M y (boundary rows included): T* enters every row of the diffusion rhs M T*, the boundary
+            // values of T* included. Only after A^T do the Dirichlet entries of T^n drop out.
+            linalg::apply( M, y, My );
+            mmoc->step_adjoint( T_old, vel, vel, prm.dt, 1, My, lambda, prm.adjoint_stokes ? &w_sens : nullptr,
+                                prm.adjoint_stokes ? &w_sens : nullptr );
+            adjoint_escapes += mmoc->last_adjoint_escapes();
+        }
+        else
+            linalg::apply( M, y, lambda );
         if ( prm.adjoint_stokes )
         {
             // w = -(d r/d u^n)^T y ; adjoint Stokes K phi = [w, 0] (K symmetric, u = 0 rows zeroed) ;
             // lambda += F^T phi with F T = Z Mu (Ra T r_hat).
-            velocity_sensitivity( dom, coords[vl], radii[vl], y, T_new, vel, w_sens, prm.dt, prm.kappa, prm.supg != 0 );
+            // MMOC: r = D T^{n+1} - M A(u^n) T^n, so w = (d A(u) T^n / d u)^T M y, from step_adjoint above.
+            if ( !mmoc_adjoint )
+                velocity_sensitivity( dom, coords[vl], radii[vl], y, T_new, vel, w_sens, prm.dt, prm.kappa,
+                                      prm.supg != 0 );
             linalg::assign( f_stokes.block_1(), w_sens );
             linalg::assign( f_stokes.block_2(), 0.0 );
             fe::strong_algebraic_homogeneous_velocity_dirichlet_enforcement_stokes_like( f_stokes, bmask[vl], BOUNDARY );
@@ -628,7 +686,7 @@ int run( const Parameters& prm )
     }
 
     // 1) synthetic observation: T_obs = forward(T_true)
-    initial_temperature( dom, coords[vl], radii[vl], T_obs, prm.r_min, prm.r_max );
+    initial_temperature( dom, coords[vl], radii[vl], T_obs, prm.r_min, prm.r_max, prm.ic_lon_offset );
     kernels::common::assign_masked_else_keep_old( T_obs.grid_data(), g_bc.grid_data(), bmask[vl], BOUNDARY );
     util::logroot << "Forward run from the true initial condition ...\n";
     snapshot = [&]( int n, const VectorW1Scalar< Real >& Tn, const VectorW1Vec< Real >& un ) {
@@ -655,6 +713,55 @@ int run( const Parameters& prm )
     linalg::assign( TN_base, T );
     dump( "misfit", misfit );
 
+    // 2b) optional: central-difference check of the MMOC step adjoint at the middle of the base trajectory
+    if ( prm.mmoc && prm.check_mmoc_adj )
+    {
+        const int              n = N / 2;
+        VectorW1Scalar< Real > xT( "xT", dom, owner[vl] ), vT( "vT", dom, owner[vl] ), Tb( "Tb", dom, owner[vl] ),
+            Tp( "Tp", dom, owner[vl] ), Tm( "Tm", dom, owner[vl] );
+        VectorW1Vec< Real > du( "du", dom, owner[vl] ), ub( "ub", dom, owner[vl] ), u_p( "u_p", dom, owner[vl] ),
+            u_m( "u_m", dom, owner[vl] );
+        perturbation( dom, coords[vl], radii[vl], xT, prm.r_min, prm.r_max );
+        linalg::assign( vT, T_store[N] ); // any consistent test vector
+        solve_stokes( xT, du );            // an admissible velocity direction (zero on the boundary)
+        linalg::assign( vel, u_store[n] );
+
+        mmoc->step_adjoint( T_store[n], vel, vel, prm.dt, 1, vT, Tb, &ub, &ub );
+        const double g_T = linalg::dot( xT, Tb );
+        const double g_u = linalg::dot( du, ub );
+        const double su  = kernels::common::max_vector_magnitude( vel.grid_data() ) /
+                          kernels::common::max_vector_magnitude( du.grid_data() );
+        util::logroot << "MMOC step adjoint check at step " << n << " (adjoint escapes "
+                      << mmoc->last_adjoint_escapes() << "): <x, A^T v> = " << g_T << ", <du, u_bar> = " << g_u
+                      << "\n";
+        util::logroot << "      eps        FD (T)            rel. err (T)   FD (u)            rel. err (u)\n";
+        for ( double eps = 1e-2; eps > 1e-9; eps *= 0.1 )
+        {
+            linalg::lincomb( Tp, { 1.0, eps }, { T_store[n], xT } );
+            linalg::lincomb( Tm, { 1.0, -eps }, { T_store[n], xT } );
+            mmoc->step( Tp, vel, vel, prm.dt, 1 );
+            mmoc->step( Tm, vel, vel, prm.dt, 1 );
+            linalg::lincomb( Tp, { 1.0, -1.0 }, { Tp, Tm } );
+            const double fd_T = linalg::dot( Tp, vT ) / ( 2 * eps );
+
+            const double e = eps * su;
+            linalg::lincomb( u_p, { 1.0, e }, { vel, du } );
+            linalg::lincomb( u_m, { 1.0, -e }, { vel, du } );
+            linalg::assign( Tp, T_store[n] );
+            linalg::assign( Tm, T_store[n] );
+            mmoc->step( Tp, u_p, u_p, prm.dt, 1 );
+            mmoc->step( Tm, u_m, u_m, prm.dt, 1 );
+            linalg::lincomb( Tp, { 1.0, -1.0 }, { Tp, Tm } );
+            const double fd_u = linalg::dot( Tp, vT ) / ( 2 * e );
+
+            char line[160];
+            std::snprintf( line, sizeof( line ), "  %.1e   %.10e   %.3e      %.10e   %.3e\n", eps, fd_T,
+                           std::abs( fd_T - g_T ) / std::abs( g_T ), fd_u, std::abs( fd_u - g_u ) / std::abs( g_u ) );
+            util::logroot << line;
+        }
+        util::logroot << "  (eps for u is relative: du is scaled to max|u^n|)\n";
+    }
+
     // 3) adjoint: lambda^N = M (T^N - T_obs), then N transposed steps backward through the stored velocities
     util::logroot << "Adjoint run ...\n";
     linalg::assign( lam, tmp ); // tmp = M (T^N - T_obs) from objective()
@@ -663,11 +770,14 @@ int run( const Parameters& prm )
     for ( int n = N - 1; n >= 0; --n )
     {
         linalg::assign( vel, u_store[n] );
-        adjoint_step( lam, T_store[n + 1] );
+        adjoint_step( lam, T_store[n], T_store[n + 1] );
         if ( n % prm.dump_every == 0 )
             dump_dual( "adj_" + std::to_string( n ), lam );
     }
     // lam = dJ/dT^0 (a dual vector: dJ = lam . dT)
+    if ( mmoc_adjoint )
+        util::logroot << "MMOC adjoint: " << adjoint_escapes
+                      << " escaped node evaluations over all steps (their foot-point derivative is dropped)\n";
 
     perturbation( dom, coords[vl], radii[vl], dT, prm.r_min, prm.r_max );
     const double gdT = linalg::dot( lam, dT );
@@ -692,9 +802,14 @@ int run( const Parameters& prm )
     util::logroot << "Adjoint: " << ( prm.adjoint_stokes ? "with adjoint Stokes (buoyancy feedback)" : "velocity held fixed" )
                   << ", energy step " << ( prm.supg ? "SUPG (tau held fixed in the adjoint)" : "Galerkin" ) << "\n";
     if ( prm.mmoc )
-        util::logroot << "Forward energy step: MMOC transport + implicit diffusion (the adjoint above is not its adjoint)\n";
-    util::logroot << "Taylor test, " << ( prm.frozen ? "perturbed runs reuse the base velocities (exact adjoint)"
-                                                      : "perturbed runs re-solve Stokes (adjoint ignores buoyancy)" )
+        util::logroot << "Forward energy step: MMOC transport + implicit diffusion; adjoint: "
+                      << ( mmoc_adjoint ? "MMOC step adjoint (consistent)" : "SUPG step (not the adjoint of MMOC)" )
+                      << "; interpolation width " << prm.mmoc_interp_w << ", limiter " << prm.mmoc_limiter
+                      << "\n";
+    util::logroot << "Taylor test, "
+                  << ( prm.frozen           ? "perturbed runs reuse the base velocities (exact adjoint)"
+                       : prm.adjoint_stokes ? "perturbed runs re-solve Stokes (adjoint includes the buoyancy feedback)"
+                                            : "perturbed runs re-solve Stokes (adjoint ignores buoyancy)" )
                   << "\n";
     util::logroot << "      h            J(T0+h dT)        |dJ|           rate1   |dJ - h g.dT|   rate2\n";
     double h = prm.h0, prev1 = 0, prev2 = 0;
@@ -746,7 +861,19 @@ int main( int argc, char** argv )
                                    "1: include the buoyancy feedback via an adjoint Stokes solve per step." );
     util::add_option_with_default( app, "--supg", prm.supg, "1: SUPG energy step; 0: pure Galerkin." );
     util::add_option_with_default( app, "--mmoc", prm.mmoc,
-                                   "1: forward energy step = MMOC transport + implicit diffusion (adjoint unchanged)." );
+                                   "1: forward energy step = MMOC transport + implicit diffusion." );
+    util::add_option_with_default( app, "--mmoc-adjoint", prm.mmoc_adjoint,
+                                   "With --mmoc 1: 1 = adjoint of the MMOC step; 0 = SUPG adjoint." );
+    util::add_option_with_default( app, "--ic-lon-offset", prm.ic_lon_offset,
+                                   "Rotate the initial temperature about z by this many degrees (0 keeps its mirror "
+                                   "planes on the meridional diamond seams)." );
+    util::add_option_with_default( app, "--check-mmoc-adjoint", prm.check_mmoc_adj,
+                                   "1: finite-difference check of the MMOC step adjoint before the adjoint run." );
+    util::add_option_with_default( app, "--mmoc-interp-width", prm.mmoc_interp_w,
+                                   "MMOC stencil nodes per direction for T: 2 = Q1, 4 = cubic, 6 = quintic." );
+    app.add_option( "--mmoc-limiter", prm.mmoc_limiter, "MMOC cell-range limiter for T." )
+        ->check( CLI::IsMember( { "clip", "q1fallback", "none" } ) )
+        ->capture_default_str();
     CLI11_PARSE( app, argc, argv );
 
     return run( prm );
