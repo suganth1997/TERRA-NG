@@ -106,6 +106,7 @@ struct Parameters
     int    steps          = 80;
     double h0             = 1e-2;
     int    halvings       = 6;
+    double h_factor       = 0.5;   // h is multiplied by this after each Taylor point
     int    frozen         = 1;
     double stokes_tol     = 1e-10;
     double energy_tol     = 1e-13;
@@ -912,7 +913,7 @@ int run( const Parameters& prm )
                   << "\n";
     util::logroot << "      h            J(T0+h dT)        |dJ|           rate1   |dJ - h g.dT|   rate2\n";
     double h = prm.h0, prev1 = 0, prev2 = 0;
-    for ( int k = 0; prm.taylor && k <= prm.halvings; ++k, h *= 0.5 )
+    for ( int k = 0; prm.taylor && k <= prm.halvings; ++k, h *= prm.h_factor )
     {
         linalg::lincomb( T, { 1.0, h }, { T0, dT } );
         if ( xdmf_on && k == 0 )
@@ -934,7 +935,8 @@ int run( const Parameters& prm )
             std::snprintf( line, sizeof( line ), "  %.4e   %.10e   %.4e     -     %.4e      -\n", h, Jh, r1, r2 );
         else
             std::snprintf( line, sizeof( line ), "  %.4e   %.10e   %.4e   %5.2f   %.4e   %5.2f\n", h, Jh, r1,
-                           std::log2( prev1 / r1 ), r2, std::log2( prev2 / r2 ) );
+                           std::log( prev1 / r1 ) / std::log( 1.0 / prm.h_factor ), r2,
+                           std::log( prev2 / r2 ) / std::log( 1.0 / prm.h_factor ) );
         util::logroot << line;
         prev1 = r1;
         prev2 = r2;
@@ -958,7 +960,8 @@ int main( int argc, char** argv )
     util::add_option_with_default( app, "--dt", prm.dt, "Fixed time step." );
     util::add_option_with_default( app, "--steps", prm.steps, "Number of time steps." );
     util::add_option_with_default( app, "--h0", prm.h0, "Largest Taylor-test perturbation size." );
-    util::add_option_with_default( app, "--halvings", prm.halvings, "Number of halvings of h." );
+    util::add_option_with_default( app, "--halvings", prm.halvings, "Number of reductions of h (by --h-factor)." );
+    util::add_option_with_default( app, "--h-factor", prm.h_factor, "Factor applied to h between Taylor points." );
     util::add_option_with_default( app, "--frozen-velocity", prm.frozen,
                                    "1: perturbed runs reuse the base velocities; 0: they re-solve Stokes." );
     util::add_option_with_default( app, "--stokes-tol", prm.stokes_tol, "FGMRES relative tolerance." );
