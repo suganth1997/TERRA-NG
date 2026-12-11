@@ -72,6 +72,7 @@
 #include "util/cli11_helper.hpp"
 #include "util/init.hpp"
 #include "util/table.hpp"
+#include "io/xdmf.hpp"
 
 using namespace terra;
 
@@ -119,6 +120,10 @@ struct Parameters
     int    check_mmoc_adj = 0;     // 1: finite-difference check of MMOCTransport::step_adjoint
     int    mmoc_interp_w  = 6;     // MMOC stencil nodes per direction: 2 = Q1, 4 = cubic, 6 = quintic
     std::string mmoc_limiter = "clip"; // MMOC cell-range limiter: clip, q1fallback or none
+    std::string ic_checkpoint_dir;     // if set: T_true from this mantlecirculation XDMF checkpoint (same layout)
+    int    ic_checkpoint_step = 0;     // write step of that checkpoint
+    double ic_checkpoint_dT   = 3500;  // K: Delta T of that run
+    double ic_checkpoint_Ts   = 300;   // K: its surface temperature (a dimensional checkpoint stores absolute T)
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -626,7 +631,12 @@ int run( const Parameters& prm )
             if ( frozen )
                 linalg::assign( vel, u_store[n] );
             else
+            {
                 solve_stokes( T, vel ); // u^n = S(T^n)
+                if ( n == 0 || n == N - 1 )
+                    util::logroot << "  step " << n << ": max|u| = "
+                                  << kernels::common::max_vector_magnitude( vel.grid_data() ) << "\n";
+            }
             if ( store )
             {
                 linalg::assign( u_store[n], vel );
@@ -686,7 +696,34 @@ int run( const Parameters& prm )
     }
 
     // 1) synthetic observation: T_obs = forward(T_true)
-    initial_temperature( dom, coords[vl], radii[vl], T_obs, prm.r_min, prm.r_max, prm.ic_lon_offset );
+    if ( prm.ic_checkpoint_dir.empty() )
+        initial_temperature( dom, coords[vl], radii[vl], T_obs, prm.r_min, prm.r_max, prm.ic_lon_offset );
+    else
+    {
+        // T of a mantlecirculation run: needs the same level and subdomain layout (any number of ranks).
+        auto meta = io::read_xdmf_checkpoint_metadata( prm.ic_checkpoint_dir );
+        if ( meta.is_err() )
+            Kokkos::abort( meta.error().c_str() );
+        auto ok = io::read_xdmf_checkpoint_grid(
+            prm.ic_checkpoint_dir, std::string( "T" ), prm.ic_checkpoint_step, dom, T_obs.grid_data() );
+        if ( ok.is_err() )
+            Kokkos::abort( ok.error().c_str() );
+        const bool dimensional = meta.unwrap().is_dimensional == 1;
+        if ( dimensional )
+        {
+            // (T - T_surface) / Delta T, so that T is 0 at the surface and 1 at the CMB like our Dirichlet values
+            VectorW1Scalar< Real > ones( "ones_ckpt", dom, owner[vl] );
+            linalg::assign( ones, 1.0 );
+            linalg::lincomb( T_obs, { 1.0 / prm.ic_checkpoint_dT, -prm.ic_checkpoint_Ts / prm.ic_checkpoint_dT },
+                             { T_obs, ones } );
+        }
+        util::logroot << "T_true from checkpoint " << prm.ic_checkpoint_dir << " step " << prm.ic_checkpoint_step
+                      << ( dimensional ? " (dimensional: (T - " + std::to_string( prm.ic_checkpoint_Ts ) + ") / " +
+                                             std::to_string( prm.ic_checkpoint_dT ) + ")"
+                                       : " (nondimensional)" )
+                      << ", T in [" << linalg::min_entry( T_obs ) << ", "
+                      << linalg::max_entry( T_obs ) << "]\n";
+    }
     kernels::common::assign_masked_else_keep_old( T_obs.grid_data(), g_bc.grid_data(), bmask[vl], BOUNDARY );
     util::logroot << "Forward run from the true initial condition ...\n";
     snapshot = [&]( int n, const VectorW1Scalar< Real >& Tn, const VectorW1Vec< Real >& un ) {
@@ -864,6 +901,16 @@ int main( int argc, char** argv )
                                    "1: forward energy step = MMOC transport + implicit diffusion." );
     util::add_option_with_default( app, "--mmoc-adjoint", prm.mmoc_adjoint,
                                    "With --mmoc 1: 1 = adjoint of the MMOC step; 0 = SUPG adjoint." );
+    util::add_option_with_default( app, "--r-min", prm.r_min, "Inner shell radius (nondimensional)." );
+    util::add_option_with_default( app, "--r-max", prm.r_max, "Outer shell radius (nondimensional)." );
+    util::add_option_with_default( app, "--ic-checkpoint-dir", prm.ic_checkpoint_dir,
+                                   "Take T_true from this mantlecirculation XDMF checkpoint directory (the run must use "
+                                   "the same --max-level, --lat-sdr and --rad-sdr)." );
+    util::add_option_with_default( app, "--ic-checkpoint-step", prm.ic_checkpoint_step, "Write step to read." );
+    util::add_option_with_default( app, "--ic-checkpoint-dT", prm.ic_checkpoint_dT,
+                                   "Delta T (K) of the checkpoint run (dimensional checkpoints)." );
+    util::add_option_with_default( app, "--ic-checkpoint-Ts", prm.ic_checkpoint_Ts,
+                                   "Surface temperature (K) of the checkpoint run (dimensional checkpoints)." );
     util::add_option_with_default( app, "--ic-lon-offset", prm.ic_lon_offset,
                                    "Rotate the initial temperature about z by this many degrees (0 keeps its mirror "
                                    "planes on the meridional diamond seams)." );
