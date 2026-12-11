@@ -111,6 +111,7 @@ struct Parameters
     double energy_tol     = 1e-13;
     std::string dump_dir;          // if set: write fields for visualisation (raw float64, one file per field)
     int    dump_every     = 20;    // snapshot interval in time steps
+    std::string xdmf_dir;          // if set: XDMF/ParaView output of the true, base, adjoint and first perturbed runs (every dump_every)
     int    taylor         = 1;     // run the Taylor test
     int    adjoint_stokes = 0;     // 1: include the buoyancy feedback (adjoint Stokes solve per step)
     int    supg           = 1;     // 0: pure Galerkin energy step (then the coupled adjoint is exact)
@@ -695,6 +696,52 @@ int run( const Parameters& prm )
         dump_vec( "xyz", xyz );
     }
 
+    // --- optional XDMF output: one writer per run; the registered buffers are filled before each write() -----
+    const bool                                xdmf_on = !prm.xdmf_dir.empty();
+    VectorW1Scalar< Real >                    xT( "T", dom, owner[vl] ), xlam( "adjoint", dom, owner[vl] ),
+        xobs( "T_obs", dom, owner[vl] ), xmis( "misfit", dom, owner[vl] ), xdT( "dT", dom, owner[vl] ),
+        xgrad( "gradient", dom, owner[vl] );
+    VectorW1Vec< Real >                       xu( "u", dom, owner[vl] );
+    VectorW1Scalar< Real >                    xTd( "T_diff", dom, owner[vl] ); // (T_pert - T_base) / h
+    VectorW1Vec< Real >                       xud( "u_diff", dom, owner[vl] ); // (u_pert - u_base) / h
+    std::optional< io::XDMFOutput< Real > >   xdmf_true, xdmf_base, xdmf_adj, xdmf_fields, xdmf_pert;
+    if ( xdmf_on )
+    {
+        for ( auto* w : { &xdmf_true, &xdmf_base } )
+        {
+            w->emplace( prm.xdmf_dir + ( w == &xdmf_true ? "/true" : "/base" ), dom, coords[vl], radii[vl] );
+            ( *w )->add( xT.grid_data() );
+            ( *w )->add( xu.grid_data() );
+        }
+        // first Taylor run (h = h0): the perturbed state and its difference to the base run, scaled by 1/h
+        xdmf_pert.emplace( prm.xdmf_dir + "/perturbed", dom, coords[vl], radii[vl] );
+        xdmf_pert->add( xT.grid_data() );
+        xdmf_pert->add( xu.grid_data() );
+        xdmf_pert->add( xTd.grid_data() );
+        xdmf_pert->add( xud.grid_data() );
+        xdmf_adj.emplace( prm.xdmf_dir + "/adjoint", dom, coords[vl], radii[vl] );
+        xdmf_adj->add( xlam.grid_data() ); // density: lambda divided by the lumped mass
+        xdmf_fields.emplace( prm.xdmf_dir + "/fields", dom, coords[vl], radii[vl] );
+        for ( auto* f : { &xobs, &xmis, &xdT, &xgrad } )
+            xdmf_fields->add( f->grid_data() );
+    }
+    /// Writes T^n (and u^n, n < N; at n = N the last velocity u^{N-1} is repeated) as time step n.
+    auto xdmf_state = [&]( std::optional< io::XDMFOutput< Real > >& w, int n, const VectorW1Scalar< Real >& Tn,
+                           const VectorW1Vec< Real >& un ) {
+        if ( !xdmf_on )
+            return;
+        linalg::assign( xT, Tn );
+        linalg::assign( xu, un );
+        w->write( n );
+    };
+    auto xdmf_adjoint = [&]( int n, const VectorW1Scalar< Real >& l ) {
+        if ( !xdmf_on )
+            return;
+        linalg::assign( xlam, l );
+        divide_entries( dom, xlam, mlump );
+        xdmf_adj->write( n );
+    };
+
     // 1) synthetic observation: T_obs = forward(T_true)
     if ( prm.ic_checkpoint_dir.empty() )
         initial_temperature( dom, coords[vl], radii[vl], T_obs, prm.r_min, prm.r_max, prm.ic_lon_offset );
@@ -730,6 +777,7 @@ int run( const Parameters& prm )
         dump( "true_T_" + std::to_string( n ), Tn );
         if ( n < N )
             dump_vec( "true_u_" + std::to_string( n ), un );
+        xdmf_state( xdmf_true, n, Tn, un );
     };
     forward( T_obs, false, false );
     dump( "T_obs", T_obs );
@@ -742,6 +790,7 @@ int run( const Parameters& prm )
         dump( "base_T_" + std::to_string( n ), Tn );
         if ( n < N )
             dump_vec( "base_u_" + std::to_string( n ), un );
+        xdmf_state( xdmf_base, n, Tn, un );
     };
     forward( T, true, false );
     snapshot = nullptr;
@@ -804,12 +853,16 @@ int run( const Parameters& prm )
     linalg::assign( lam, tmp ); // tmp = M (T^N - T_obs) from objective()
     zero_on_boundary( lam, bmask[vl] );
     dump_dual( "adj_" + std::to_string( N ), lam );
+    xdmf_adjoint( N, lam );
     for ( int n = N - 1; n >= 0; --n )
     {
         linalg::assign( vel, u_store[n] );
         adjoint_step( lam, T_store[n], T_store[n + 1] );
         if ( n % prm.dump_every == 0 )
+        {
             dump_dual( "adj_" + std::to_string( n ), lam );
+            xdmf_adjoint( n, lam );
+        }
     }
     // lam = dJ/dT^0 (a dual vector: dJ = lam . dT)
     if ( mmoc_adjoint )
@@ -820,6 +873,15 @@ int run( const Parameters& prm )
     const double gdT = linalg::dot( lam, dT );
     dump( "dT", dT );
     dump_dual( "gradient", lam );
+    if ( xdmf_on )
+    {
+        linalg::assign( xobs, T_obs );
+        linalg::assign( xmis, misfit );
+        linalg::assign( xdT, dT );
+        linalg::assign( xgrad, lam );
+        divide_entries( dom, xgrad, mlump );
+        xdmf_fields->write( 0 );
+    }
     if ( !prm.dump_dir.empty() )
     {
         // Response of the final temperature to the perturbation, (T^N(T0 + h dT) - T^N(T0)) / h, with the base
@@ -853,7 +915,17 @@ int run( const Parameters& prm )
     for ( int k = 0; prm.taylor && k <= prm.halvings; ++k, h *= 0.5 )
     {
         linalg::lincomb( T, { 1.0, h }, { T0, dT } );
+        if ( xdmf_on && k == 0 )
+            snapshot = [&, h]( int n, const VectorW1Scalar< Real >& Tn, const VectorW1Vec< Real >& un ) {
+                const int nu = n < N ? n : N - 1; // at n = N the last velocity u^{N-1} is repeated
+                linalg::assign( xT, Tn );
+                linalg::assign( xu, un );
+                linalg::lincomb( xTd, { 1.0 / h, -1.0 / h }, { Tn, T_store[n] } );
+                linalg::lincomb( xud, { 1.0 / h, -1.0 / h }, { un, u_store[nu] } );
+                xdmf_pert->write( n );
+            };
         forward( T, false, prm.frozen != 0 );
+        snapshot = nullptr;
         const double Jh = objective( T );
         const double r1 = std::abs( Jh - J0 );
         const double r2 = std::abs( Jh - J0 - h * gdT );
@@ -892,7 +964,11 @@ int main( int argc, char** argv )
     util::add_option_with_default( app, "--stokes-tol", prm.stokes_tol, "FGMRES relative tolerance." );
     util::add_option_with_default( app, "--energy-tol", prm.energy_tol, "BiCGStab relative tolerance." );
     util::add_option_with_default( app, "--dump-dir", prm.dump_dir, "Write fields for visualisation into this directory." );
-    util::add_option_with_default( app, "--dump-every", prm.dump_every, "Snapshot interval in time steps." );
+    util::add_option_with_default( app, "--dump-every", prm.dump_every,
+                                   "Snapshot interval in time steps (raw dumps and XDMF)." );
+    util::add_option_with_default( app, "--xdmf-dir", prm.xdmf_dir,
+                                   "Write XDMF output (ParaView) of the true, base and adjoint runs into "
+                                   "<dir>/{true,base,adjoint,perturbed}, plus T_obs, misfit, dT and gradient in <dir>/fields." );
     util::add_option_with_default( app, "--taylor", prm.taylor, "Run the Taylor test (0: only the fields)." );
     util::add_option_with_default( app, "--adjoint-stokes", prm.adjoint_stokes,
                                    "1: include the buoyancy feedback via an adjoint Stokes solve per step." );
