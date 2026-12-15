@@ -943,7 +943,7 @@ int run( const Parameters& prm )
                       << linalg::max_entry( T_obs ) << "]\n";
     }
     kernels::common::assign_masked_else_keep_old( T_obs.grid_data(), g_bc.grid_data(), bmask[vl], BOUNDARY );
-    util::logroot << "Forward run from the true initial condition ...\n";
+    util::logroot << "Ground-truth run from T_true (synthetic T_obs) ...\n";
     snapshot = [&]( int n, const VectorW1Scalar< Real >& Tn, const VectorW1Vec< Real >& un ) {
         dump( "true_T_" + std::to_string( n ), Tn );
         if ( n < N )
