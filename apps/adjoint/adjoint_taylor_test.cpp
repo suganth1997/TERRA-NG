@@ -4,7 +4,9 @@
 /// test (Ponsuganth Ilangovan, apps/2024-convbench/adjoint-stuff/SphereInverse.cpp on branch ponsuganth/adjoint-stuff).
 ///
 /// Forward model (nondimensional Boussinesq convection in a spherical shell, constant viscosity):
-///   Stokes:  -div(2 eps(u)) + grad p = Ra T r_hat,  div u = 0,  u = 0 on both boundaries (no-slip)
+///   Stokes:  -div(2 eps(u)) + grad p = Ra T r_hat,  div u = 0,  u = 0 on both boundaries (no-slip), or with
+///            --freeslip 1 u.n = 0 and no tangential stress on both (rigid rotations projected out), or with
+///            --freeslip 2 / 3 free-slip on the CMB / the surface only and no-slip on the other
 ///   Energy:  (M + dt (K + C(u) + G(u))) T^{n+1} = M T^n   (implicit SUPG step, kappa = 1),
 ///            T = 1 at the CMB, T = 0 at the surface (strong Dirichlet).
 ///   Step order as in the reference: u^0 = S(T^0); then for n = 0..N-1: T^{n+1} = E(u^n) T^n, u^{n+1} = S(T^{n+1}).
@@ -41,11 +43,14 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <Kokkos_Core.hpp>
 
 #include "fe/strong_algebraic_dirichlet_enforcement.hpp"
+#include "fe/solver_utils.hpp"
+#include "fe/strong_algebraic_freeslip_enforcement.hpp"
 #include "fe/wedge/operators/shell/epsilon_divdiv_stokes.hpp"
 #include "fe/wedge/operators/shell/kmass.hpp"
 #include "fe/wedge/operators/shell/mass.hpp"
@@ -57,6 +62,7 @@
 #include "communication/shell/communication.hpp"
 #include "grid/shell/bit_masks.hpp"
 #include "linalg/solvers/block_preconditioner_2x2.hpp"
+#include "linalg/solvers/chebyshev.hpp"
 #include "linalg/solvers/fgmres.hpp"
 #include "linalg/solvers/jacobi.hpp"
 #include "linalg/solvers/multigrid.hpp"
@@ -82,6 +88,7 @@ using grid::Grid4DDataScalar;
 using grid::shell::BoundaryConditions;
 using grid::shell::DistributedDomain;
 using grid::shell::BoundaryConditionFlag::DIRICHLET;
+using grid::shell::BoundaryConditionFlag::FREESLIP;
 using grid::shell::ShellBoundaryFlag;
 using grid::shell::ShellBoundaryFlag::BOUNDARY;
 using grid::shell::ShellBoundaryFlag::CMB;
@@ -110,12 +117,16 @@ struct Parameters
     int    frozen         = 1;
     double stokes_tol     = 1e-10;
     double energy_tol     = 1e-13;
+    int    mg_cheby_order      = 2;  // velocity-MG Chebyshev smoother order (mantlecirculation default)
+    int    mg_smoothing_steps  = 2;  // Chebyshev pre/post smoothing steps
+    int    mg_power_iterations = 10; // power iterations for the Chebyshev lambda_max estimate
     std::string dump_dir;          // if set: write fields for visualisation (raw float64, one file per field)
     int    dump_every     = 20;    // snapshot interval in time steps
     std::string xdmf_dir;          // if set: XDMF/ParaView output of the true, base, adjoint and first perturbed runs (every dump_every)
     int    taylor         = 1;     // run the Taylor test
     int    adjoint_stokes = 0;     // 1: include the buoyancy feedback (adjoint Stokes solve per step)
     int    supg           = 1;     // 0: pure Galerkin energy step (then the coupled adjoint is exact)
+    int    freeslip       = 0;     // free-slip velocity on 1: both boundaries, 2: the CMB, 3: the surface; 0: none
     int    mmoc           = 0;     // 1: forward energy step = MMOC transport + implicit Galerkin diffusion
     int    mmoc_adjoint   = 1;     // with --mmoc 1: 1 = adjoint of the MMOC step, 0 = SUPG adjoint
     double ic_lon_offset  = 0;     // degrees: rotates the initial condition about z (breaks seam symmetry)
@@ -345,6 +356,23 @@ void radial_dot( const DistributedDomain& domain, const Grid3DDataVec< Real, 3 >
     Kokkos::fence();
 }
 
+/// Rigid rotation e_k x X at every node (k = 0, 1, 2).
+void rotation_mode( const DistributedDomain& domain, const Grid3DDataVec< Real, 3 >& coords,
+                    const Grid2DDataScalar< Real >& radii, int k, VectorW1Vec< Real >& out )
+{
+    auto o = out.grid_data();
+    Kokkos::parallel_for(
+        "rotation_mode", local_domain_md_range_policy_nodes( domain ), KOKKOS_LAMBDA( int s, int x, int y, int r ) {
+            const auto p = grid::shell::coords( s, x, y, r, coords, radii );
+            const Real v[3] = { k == 0 ? Real( 0 ) : ( k == 1 ? p( 2 ) : -p( 1 ) ),
+                                k == 0 ? -p( 2 ) : ( k == 1 ? Real( 0 ) : p( 0 ) ),
+                                k == 0 ? p( 1 ) : ( k == 1 ? -p( 0 ) : Real( 0 ) ) };
+            for ( int d = 0; d < 3; ++d )
+                o( s, x, y, r, d ) = v[d];
+        } );
+    Kokkos::fence();
+}
+
 void zero_on_boundary( VectorW1Scalar< Real >& v, const Grid4DDataScalar< ShellBoundaryFlag >& bmask )
 {
     kernels::common::assign_masked_else_keep_old( v.grid_data(), Real( 0 ), bmask, BOUNDARY );
@@ -393,10 +421,31 @@ int run( const Parameters& prm )
 
     // --- Stokes operator and solver (as in tests/test_epsilon_divdiv_stokes.cpp, viscosity 1) ------------------
     BoundaryConditions bcs = { { CMB, DIRICHLET }, { SURFACE, DIRICHLET } }; // array type: must not be const
+    const bool fs_cmb  = prm.freeslip == 1 || prm.freeslip == 2;
+    const bool fs_srf  = prm.freeslip == 1 || prm.freeslip == 3;
+    const bool fs_both = fs_cmb && fs_srf; // only then are the rigid rotations in the kernel
+    if ( fs_cmb )
+        grid::shell::set_boundary_condition_flag( bcs, CMB, FREESLIP );
+    if ( fs_srf )
+        grid::shell::set_boundary_condition_flag( bcs, SURFACE, FREESLIP );
 
     VectorW1Scalar< Real > visc( "visc", dom, owner[vl] );
     linalg::assign( visc, 1.0 );
     Stokes  K( dom, domains[pl], coords[vl], radii[vl], bmask[vl], visc.grid_data(), bcs, false );
+
+    // Free-slip normals consistent with the discrete gradient (n ~ B^T 1, as mantlecirculation's default): with r_hat
+    // a constant pressure is only nearly in the kernel and FGMRES stagnates near 3e-7. Set before anything copies K.
+    Grid3DDataVec< Real, 3 > fs_normals_cmb = coords[vl], fs_normals_surface = coords[vl];
+    if ( fs_cmb || fs_srf )
+    {
+        BoundaryConditions bcs_neumann = { { CMB, grid::shell::BoundaryConditionFlag::NEUMANN },
+                                           { SURFACE, grid::shell::BoundaryConditionFlag::NEUMANN } };
+        Stokes             K_neumann( dom, domains[pl], coords[vl], radii[vl], bmask[vl], visc.grid_data(),
+                                      bcs_neumann, false );
+        std::tie( fs_normals_cmb, fs_normals_surface ) = fe::consistent_freeslip_normals< Real >(
+            K_neumann, dom, domains[pl], owner[vl], owner[pl], coords[vl], bmask[vl], bcs );
+        K.set_freeslip_normals( fs_normals_cmb, fs_normals_surface );
+    }
     VecMass Mu( dom, coords[vl], radii[vl], false );
 
     std::vector< VectorW1Scalar< Real > > visc_c;
@@ -414,35 +463,47 @@ int run( const Parameters& prm )
             A_c.emplace_back( domains[l], coords[l], radii[l], bmask[l], visc_c.back().grid_data(), bcs, false );
             P.emplace_back( linalg::OperatorApplyMode::Add );
             R.emplace_back( domains[l] );
+            // As mantlecirculation: zero the restricted residual on no-slip (Dirichlet) boundary shells, so the
+            // v-cycle does not leak a solver-tolerance-sized velocity back onto the fine boundary.
+            R.back().set_dirichlet_boundary_zeroing( !fs_cmb, !fs_srf );
             mg_r.emplace_back( "mg_r" + std::to_string( l ), domains[l], owner[l] );
             mg_e.emplace_back( "mg_e" + std::to_string( l ), domains[l], owner[l] );
         }
     }
 
-    using Smoother = linalg::solvers::Jacobi< Viscous >;
-    std::vector< Smoother > smoothers;
+    // Chebyshev-accelerated Jacobi smoother, as mantlecirculation (order 2, 2 pre/post steps, 10 power iterations
+    // for lambda_max(D^-1 A), estimated on the first application).
+    using Smoother = linalg::solvers::Chebyshev< Viscous >;
+    std::vector< Smoother >            smoothers;
+    std::vector< VectorW1Vec< Real > > mg_tmp2;
     for ( int l = 0; l < nl; ++l )
     {
         inv_diag.emplace_back( "inv_diag" + std::to_string( l ), domains[l], owner[l] );
-        VectorW1Vec< Real > ones( "ones", domains[l], owner[l] ), pi0( "pi0", domains[l], owner[l] ),
-            pi1( "pi1", domains[l], owner[l] );
+        mg_tmp2.emplace_back( "mg_tmp2" + std::to_string( l ), domains[l], owner[l] );
+        VectorW1Vec< Real > ones( "ones", domains[l], owner[l] );
         linalg::assign( ones, 1.0 );
         Viscous& A = ( l == nl - 1 ) ? K.block_11() : A_c[l];
         A.set_diagonal( true );
         linalg::apply( A, ones, inv_diag.back() );
         A.set_diagonal( false );
         linalg::invert_entries( inv_diag.back() );
-        linalg::DiagonallyScaledOperator< Viscous > DA( A, inv_diag[l] );
-        const double max_ev = linalg::solvers::power_iteration< linalg::DiagonallyScaledOperator< Viscous > >(
-            DA, pi0, pi1, 100 );
-        smoothers.emplace_back( inv_diag[l], 3, mg_tmp[l], 2.0 / ( 1.3 * max_ev ) );
+        smoothers.emplace_back(
+            prm.mg_cheby_order,
+            inv_diag[l],
+            std::vector< VectorW1Vec< Real > >{ mg_tmp[l], mg_tmp2[l] },
+            prm.mg_smoothing_steps,
+            prm.mg_power_iterations );
     }
 
     using Coarse = linalg::solvers::PCG< Viscous >;
     std::vector< VectorW1Vec< Real > > coarse_tmp;
     for ( int i = 0; i < 4; ++i )
         coarse_tmp.emplace_back( "coarse_tmp", domains[0], owner[0] );
-    Coarse coarse( linalg::solvers::IterativeSolverParameters{ 1000, 1e-8, 1e-16 }, table, coarse_tmp );
+    // free-slip/free-slip: the coarse operator is nearly singular (rotations, only a 1e-7 penalty), so cap the
+    // coarse solve as mantlecirculation does instead of iterating it to 1e-8.
+    Coarse coarse( fs_both ? linalg::solvers::IterativeSolverParameters{ 50, 1e-6, 1e-16 } :
+                                  linalg::solvers::IterativeSolverParameters{ 1000, 1e-8, 1e-16 },
+                   table, coarse_tmp );
 
     using PrecVisc = linalg::solvers::Multigrid< Viscous, Prolongation, Restriction, Smoother, Coarse >;
     PrecVisc prec_11( P, R, A_c, mg_r, mg_e, mg_tmp, smoothers, smoothers, coarse, 1, 1e-8 );
@@ -477,18 +538,65 @@ int run( const Parameters& prm )
     linalg::solvers::FGMRES< Stokes, PrecStokes > fgmres( fgmres_tmp, fopt, table, prec_stokes );
 
     VectorW1IsoW2W1< Real > up( "up", dom, domains[pl], owner[vl], owner[pl] );
+    int  stokes_solves = 0;
+    auto log_stokes    = [&]( const char* what ) { // FGMRES / coarse PCG counts of the first few solves
+        if ( stokes_solves++ >= 3 )
+            return;
+        const auto fg = table->query_rows_equals( "tag", std::string( "fgmres_solver" ) );
+        const auto cg = table->query_rows_equals( "tag", std::string( "pcg_solver" ) );
+        util::logroot << "  Stokes solve (" << what << "): " << fg.rows().size() << " FGMRES rows, "
+                      << cg.rows().size() << " coarse PCG rows\n";
+        if ( !fg.rows().empty() )
+            fg.print_pretty();
+    };
     VectorW1IsoW2W1< Real > f_stokes( "f_stokes", dom, domains[pl], owner[vl], owner[pl] );
     VectorW1Vec< Real >     force( "force", dom, owner[vl] );
 
-    /// u <- velocity of the Stokes solution with buoyancy Ra T r_hat (no-slip, so homogeneous velocity BCs).
+    /// Homogeneous velocity BCs on a Stokes vector: no-slip zeroes the boundary velocity, free-slip its normal
+    /// component (the operator's normals). Both are symmetric projections E.
+    auto enforce_velocity_bc = [&]( VectorW1IsoW2W1< Real >& v ) {
+        if ( fs_cmb )
+            fe::strong_algebraic_freeslip_enforcement_in_place( v, fs_normals_cmb, bmask[vl], CMB );
+        else
+            fe::strong_algebraic_homogeneous_velocity_dirichlet_enforcement_stokes_like( v, bmask[vl], CMB );
+        if ( fs_srf )
+            fe::strong_algebraic_freeslip_enforcement_in_place( v, fs_normals_surface, bmask[vl], SURFACE );
+        else
+            fe::strong_algebraic_homogeneous_velocity_dirichlet_enforcement_stokes_like( v, bmask[vl], SURFACE );
+    };
+
+    /// Free-slip on both boundaries leaves the rigid rotations (nearly) in the kernel. The model velocity is
+    /// u = P S^{-1} P E f with P = I - Q Q^T (Q: l2-orthonormal nodal rotations with E applied, so E Q = Q and P
+    /// and E commute); its transpose E P S^{-1} P is applied in the adjoint. P = I unless both are free-slip.
+    std::vector< VectorW1Vec< Real > > rot_q;
+    if ( fs_both )
+        for ( int k = 0; k < 3; ++k )
+        {
+            rot_q.emplace_back( "rot_q" + std::to_string( k ), dom, owner[vl] );
+            rotation_mode( dom, coords[vl], radii[vl], k, f_stokes.block_1() );
+            enforce_velocity_bc( f_stokes );
+            linalg::assign( rot_q[k], f_stokes.block_1() );
+            for ( int j = 0; j < k; ++j )
+                linalg::lincomb( rot_q[k], { 1.0, -linalg::dot( rot_q[k], rot_q[j] ) }, { rot_q[k], rot_q[j] } );
+            linalg::lincomb( rot_q[k], { 1.0 / std::sqrt( linalg::dot( rot_q[k], rot_q[k] ) ) }, { rot_q[k] } );
+        }
+    auto remove_rotations = [&]( VectorW1Vec< Real >& v ) {
+        for ( auto& q : rot_q )
+            linalg::lincomb( v, { 1.0, -linalg::dot( v, q ) }, { v, q } );
+    };
+
+    /// u <- velocity of the Stokes solution with buoyancy Ra T r_hat (homogeneous velocity BCs).
     auto solve_stokes = [&]( const VectorW1Scalar< Real >& T, VectorW1Vec< Real >& u ) {
         buoyancy( dom, coords[vl], T, force, prm.Ra );
         linalg::apply( Mu, force, f_stokes.block_1() );
         linalg::assign( f_stokes.block_2(), 0.0 );
-        fe::strong_algebraic_homogeneous_velocity_dirichlet_enforcement_stokes_like( f_stokes, bmask[vl], BOUNDARY );
+        enforce_velocity_bc( f_stokes );
+        remove_rotations( f_stokes.block_1() );
         linalg::assign( up, 0.0 );
         linalg::solvers::solve( fgmres, K, up, f_stokes );
+        remove_rotations( up.block_1() );
         linalg::assign( u, up.block_1() );
+        log_stokes( "forward" );
         table->clear();
     };
 
@@ -558,6 +666,22 @@ int run( const Parameters& prm )
     VectorW1Scalar< Real > y( "y", dom, owner[vl] );
     VectorW1Vec< Real >    w_sens( "w_sens", dom, owner[vl] ), Mphi( "Mphi", dom, owner[vl] );
     VectorW1Scalar< Real > feedback( "feedback", dom, owner[vl] );
+    /// out <- F^T phi with K phi = [w, 0]: the transpose of T -> u = S(T) applied to a velocity dual vector w
+    /// (F T = Mu (Ra T r_hat); velocity BCs and the rotation projection as in solve_stokes).
+    auto adjoint_stokes = [&]( const VectorW1Vec< Real >& w, VectorW1Scalar< Real >& out ) {
+        linalg::assign( f_stokes.block_1(), w );
+        linalg::assign( f_stokes.block_2(), 0.0 );
+        enforce_velocity_bc( f_stokes );
+        remove_rotations( f_stokes.block_1() );
+        linalg::assign( up, 0.0 );
+        linalg::solvers::solve( fgmres, K, up, f_stokes );
+        remove_rotations( up.block_1() );
+        enforce_velocity_bc( up );
+        log_stokes( "adjoint" );
+        linalg::apply( Mu, up.block_1(), Mphi );
+        radial_dot( dom, coords[vl], Mphi, out, prm.Ra );
+        table->clear();
+    };
     const bool mmoc_adjoint = prm.mmoc && prm.mmoc_adjoint;
     VectorW1Scalar< Real > My( "My", dom, owner[vl] );
     long long              adjoint_escapes = 0;
@@ -601,14 +725,7 @@ int run( const Parameters& prm )
             if ( !mmoc_adjoint )
                 velocity_sensitivity( dom, coords[vl], radii[vl], y, T_new, vel, w_sens, prm.dt, prm.kappa,
                                       prm.supg != 0 );
-            linalg::assign( f_stokes.block_1(), w_sens );
-            linalg::assign( f_stokes.block_2(), 0.0 );
-            fe::strong_algebraic_homogeneous_velocity_dirichlet_enforcement_stokes_like( f_stokes, bmask[vl], BOUNDARY );
-            linalg::assign( up, 0.0 );
-            linalg::solvers::solve( fgmres, K, up, f_stokes );
-            kernels::common::assign_masked_else_keep_old( up.block_1().grid_data(), Real( 0 ), bmask[vl], BOUNDARY );
-            linalg::apply( Mu, up.block_1(), Mphi );
-            radial_dot( dom, coords[vl], Mphi, feedback, prm.Ra );
+            adjoint_stokes( w_sens, feedback );
             linalg::lincomb( lambda, { 1.0, 1.0 }, { lambda, feedback } );
         }
         zero_on_boundary( lambda, bmask[vl] );
@@ -966,6 +1083,14 @@ int main( int argc, char** argv )
                                    "1: perturbed runs reuse the base velocities; 0: they re-solve Stokes." );
     util::add_option_with_default( app, "--stokes-tol", prm.stokes_tol, "FGMRES relative tolerance." );
     util::add_option_with_default( app, "--energy-tol", prm.energy_tol, "BiCGStab relative tolerance." );
+    util::add_option_with_default(
+        app, "--mg-cheby-order", prm.mg_cheby_order, "Velocity-multigrid Chebyshev smoother order (1 = weighted Jacobi)." );
+    util::add_option_with_default(
+        app, "--mg-smoothing-steps", prm.mg_smoothing_steps, "Velocity-multigrid Chebyshev pre/post smoothing steps." );
+    util::add_option_with_default( app,
+                                   "--mg-power-iterations",
+                                   prm.mg_power_iterations,
+                                   "Power iterations for the Chebyshev smoother's lambda_max estimate." );
     util::add_option_with_default( app, "--dump-dir", prm.dump_dir, "Write fields for visualisation into this directory." );
     util::add_option_with_default( app, "--dump-every", prm.dump_every,
                                    "Snapshot interval in time steps (raw dumps and XDMF)." );
@@ -976,6 +1101,9 @@ int main( int argc, char** argv )
     util::add_option_with_default( app, "--adjoint-stokes", prm.adjoint_stokes,
                                    "1: include the buoyancy feedback via an adjoint Stokes solve per step." );
     util::add_option_with_default( app, "--supg", prm.supg, "1: SUPG energy step; 0: pure Galerkin." );
+    util::add_option_with_default( app, "--freeslip", prm.freeslip,
+                                   "Free-slip velocity on 1: both boundaries (rigid rotations projected out), 2: the "
+                                   "CMB only, 3: the surface only (no-slip on the other); 0: no-slip on both." );
     util::add_option_with_default( app, "--mmoc", prm.mmoc,
                                    "1: forward energy step = MMOC transport + implicit diffusion." );
     util::add_option_with_default( app, "--mmoc-adjoint", prm.mmoc_adjoint,
