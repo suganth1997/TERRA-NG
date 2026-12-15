@@ -131,8 +131,13 @@ struct Parameters
     int    mmoc_adjoint   = 1;     // with --mmoc 1: 1 = adjoint of the MMOC step, 0 = SUPG adjoint
     double ic_lon_offset  = 0;     // degrees: rotates the initial condition about z (breaks seam symmetry)
     int    check_mmoc_adj = 0;     // 1: finite-difference check of MMOCTransport::step_adjoint
+    int    check_stokes_adj = 0;   // 1: dot-product test of the Stokes map and its adjoint (plus repeatability)
+    int    check_layers   = 0;     // 1 (with --check-mmoc-adjoint): repeat the u part with du / v restricted to layers
     int    mmoc_interp_w  = 6;     // MMOC stencil nodes per direction: 2 = Q1, 4 = cubic, 6 = quintic
     std::string mmoc_limiter = "clip"; // MMOC cell-range limiter: clip, q1fallback or none
+    int    clamp_initial  = 0;     // 1: clamp T^0 to [0, 1] and use dT = (clamp(T^0 + h0 dT, 0, 1) - T^0) / h0
+    int    dT_weight      = 0;     // 1: dT *= max(0, 4 T0 (1 - T0)), zero where T0 is extremal
+    int    mmoc_global_limiter = 1;    // 1: clip MMOC values to the global range of T^n (0: off, the step is linear in T)
     std::string ic_checkpoint_dir;     // if set: T_true from this mantlecirculation XDMF checkpoint (same layout)
     int    ic_checkpoint_step = 0;     // write step of that checkpoint
     double ic_checkpoint_dT   = 3500;  // K: Delta T of that run
@@ -178,6 +183,30 @@ void perturbation( const DistributedDomain& domain, const Grid3DDataVec< Real, 3
             data( s, x, y, r ) =
                 bump * ( Kokkos::sin( 5.0 * p( 0 ) + 0.3 ) * Kokkos::cos( 3.0 * p( 1 ) - 0.7 ) +
                          0.5 * Kokkos::sin( 4.0 * p( 2 ) + 1.1 ) );
+        } );
+    Kokkos::fence();
+}
+
+/// v <- clamp(v, lo, hi) at every node.
+void clamp_entries( const DistributedDomain& domain, VectorW1Scalar< Real >& v, Real lo, Real hi )
+{
+    auto d = v.grid_data();
+    Kokkos::parallel_for(
+        "clamp_entries", local_domain_md_range_policy_nodes( domain ), KOKKOS_LAMBDA( int s, int x, int y, int r ) {
+            d( s, x, y, r ) = Kokkos::clamp( d( s, x, y, r ), lo, hi );
+        } );
+    Kokkos::fence();
+}
+
+/// dT <- dT * max(0, 4 T (1 - T)) (vanishes where T is at or outside [0, 1]).
+void weight_by_range( const DistributedDomain& domain, const VectorW1Scalar< Real >& T, VectorW1Scalar< Real >& dT )
+{
+    auto t = T.grid_data();
+    auto d = dT.grid_data();
+    Kokkos::parallel_for(
+        "weight_dT", local_domain_md_range_policy_nodes( domain ), KOKKOS_LAMBDA( int s, int x, int y, int r ) {
+            const Real v = t( s, x, y, r );
+            d( s, x, y, r ) *= Kokkos::max( Real( 0 ), Real( 4 ) * v * ( Real( 1 ) - v ) );
         } );
     Kokkos::fence();
 }
@@ -376,6 +405,29 @@ void rotation_mode( const DistributedDomain& domain, const Grid3DDataVec< Real, 
 void zero_on_boundary( VectorW1Scalar< Real >& v, const Grid4DDataScalar< ShellBoundaryFlag >& bmask )
 {
     kernels::common::assign_masked_else_keep_old( v.grid_data(), Real( 0 ), bmask, BOUNDARY );
+}
+
+/// Keeps only the radial layers k in [k_lo, k_hi], k counted from the surface (k = 0 the surface nodes), and zeroes the
+/// rest. Assumes one radial subdomain (--rad-sdr 0), so the local radial index is the global one.
+template < typename Data >
+void keep_layers( const DistributedDomain& domain, const Data& d, int k_lo, int k_hi, int ncomp )
+{
+    const int nr = static_cast< int >( d.extent( 3 ) );
+    Kokkos::parallel_for(
+        "keep_layers", local_domain_md_range_policy_nodes( domain ), KOKKOS_LAMBDA( int s, int x, int y, int r ) {
+            const int k = nr - 1 - r;
+            if ( k < k_lo || k > k_hi )
+            {
+                if constexpr ( Data::rank == 5 )
+                {
+                    for ( int c = 0; c < ncomp; ++c )
+                        d( s, x, y, r, c ) = 0;
+                }
+                else
+                    d( s, x, y, r ) = 0;
+            }
+        } );
+    Kokkos::fence();
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -629,6 +681,7 @@ int run( const Parameters& prm )
     D_neu.set_supg_enabled( false );
     D_neu_diag.set_supg_enabled( false );
     std::optional< fe::wedge::operators::shell::MMOCTransport< Real > > mmoc;
+    const bool gl = prm.mmoc_global_limiter != 0; // global-range clip of the MMOC values (forward and adjoint)
     if ( prm.mmoc )
         mmoc.emplace( dom,
                       owner[vl],
@@ -642,7 +695,7 @@ int run( const Parameters& prm )
     /// --mmoc 1: T <- D^-1 M A(vel) T, A the MMOC transport with u^n held over the step, D = M + dt K.
     auto energy_step = [&]( VectorW1Scalar< Real >& T ) {
         if ( prm.mmoc )
-            mmoc->step( T, vel, vel, prm.dt, 1 ); // one substep: substeps refine the trajectory only (accuracy)
+            mmoc->step( T, vel, vel, prm.dt, 1, gl ); // one substep: substeps refine the trajectory only (accuracy)
         Energy& L      = prm.mmoc ? D : E;
         Energy& L_neu  = prm.mmoc ? D_neu : E_neu;
         Energy& L_diag = prm.mmoc ? D_neu_diag : E_neu_diag;
@@ -712,7 +765,7 @@ int run( const Parameters& prm )
             // values of T* included. Only after A^T do the Dirichlet entries of T^n drop out.
             linalg::apply( M, y, My );
             mmoc->step_adjoint( T_old, vel, vel, prm.dt, 1, My, lambda, prm.adjoint_stokes ? &w_sens : nullptr,
-                                prm.adjoint_stokes ? &w_sens : nullptr );
+                                prm.adjoint_stokes ? &w_sens : nullptr, gl );
             adjoint_escapes += mmoc->last_adjoint_escapes();
         }
         else
@@ -902,6 +955,8 @@ int run( const Parameters& prm )
 
     // 2) base run from the guess T^0 = T_obs, storing the trajectory
     linalg::assign( T0, T_obs );
+    if ( prm.clamp_initial )
+        clamp_entries( dom, T0, Real( 0 ), Real( 1 ) ); // T^0 within the Dirichlet range, like every perturbed start
     linalg::assign( T, T0 );
     util::logroot << "Base forward run from T^0 = T_obs ...\n";
     snapshot = [&]( int n, const VectorW1Scalar< Real >& Tn, const VectorW1Vec< Real >& un ) {
@@ -917,6 +972,43 @@ int run( const Parameters& prm )
     linalg::assign( TN_base, T );
     dump( "misfit", misfit );
 
+    // 2a) optional: dot-product test of the Stokes map T -> u = S(T) against adjoint_stokes, and repeatability
+    if ( prm.check_stokes_adj )
+    {
+        VectorW1Scalar< Real > xT( "xT", dom, owner[vl] ), g1( "g1", dom, owner[vl] ), g2( "g2", dom, owner[vl] );
+        VectorW1Vec< Real >    u1( "u1", dom, owner[vl] ), u2( "u2", dom, owner[vl] ), w( "w", dom, owner[vl] ),
+            rot( "rot", dom, owner[vl] );
+        perturbation( dom, coords[vl], radii[vl], xT, prm.r_min, prm.r_max );
+        util::logroot << "Stokes adjoint check: <S(x), w> vs <x, S^T w>; repeat = rel. difference of two identical "
+                         "solves\n";
+        util::logroot << "  w                        <S(x), w>           <x, S^T w>          rel. err    repeat S    "
+                         "repeat S^T\n";
+        solve_stokes( xT, u1 );
+        solve_stokes( xT, u2 );
+        linalg::lincomb( u2, { 1.0, -1.0 }, { u2, u1 } );
+        const double rep_f = std::sqrt( linalg::dot( u2, u2 ) / linalg::dot( u1, u1 ) );
+        for ( int c = 0; c < 3; ++c )
+        {
+            // c = 0: the base velocity u^{N/2} (smooth); 1: a rigid rotation about z; 2: their sum
+            const char* name = c == 0 ? "u^{N/2}" : ( c == 1 ? "rotation e_z x X" : "u^{N/2} + rotation" );
+            rotation_mode( dom, coords[vl], radii[vl], 2, rot );
+            const double sr = kernels::common::max_vector_magnitude( u_store[N / 2].grid_data() ) /
+                              kernels::common::max_vector_magnitude( rot.grid_data() );
+            linalg::lincomb( w, { c != 1 ? 1.0 : 0.0, c != 0 ? sr : 0.0 }, { u_store[N / 2], rot } );
+            adjoint_stokes( w, g1 );
+            adjoint_stokes( w, g2 );
+            zero_on_boundary( g1, bmask[vl] ); // x vanishes on the boundary, as every admissible dT does
+            zero_on_boundary( g2, bmask[vl] );
+            const double lhs = linalg::dot( u1, w ), rhs = linalg::dot( xT, g1 );
+            linalg::lincomb( g2, { 1.0, -1.0 }, { g2, g1 } );
+            const double rep_a = std::sqrt( linalg::dot( g2, g2 ) / linalg::dot( g1, g1 ) );
+            char         line[200];
+            std::snprintf( line, sizeof( line ), "  %-22s   %+.12e   %+.12e   %.3e   %.3e   %.3e\n", name, lhs, rhs,
+                           std::abs( lhs - rhs ) / std::max( std::abs( lhs ), std::abs( rhs ) ), rep_f, rep_a );
+            util::logroot << line;
+        }
+    }
+
     // 2b) optional: central-difference check of the MMOC step adjoint at the middle of the base trajectory
     if ( prm.mmoc && prm.check_mmoc_adj )
     {
@@ -930,7 +1022,7 @@ int run( const Parameters& prm )
         solve_stokes( xT, du );            // an admissible velocity direction (zero on the boundary)
         linalg::assign( vel, u_store[n] );
 
-        mmoc->step_adjoint( T_store[n], vel, vel, prm.dt, 1, vT, Tb, &ub, &ub );
+        mmoc->step_adjoint( T_store[n], vel, vel, prm.dt, 1, vT, Tb, &ub, &ub, gl );
         const double g_T = linalg::dot( xT, Tb );
         const double g_u = linalg::dot( du, ub );
         const double su  = kernels::common::max_vector_magnitude( vel.grid_data() ) /
@@ -943,8 +1035,8 @@ int run( const Parameters& prm )
         {
             linalg::lincomb( Tp, { 1.0, eps }, { T_store[n], xT } );
             linalg::lincomb( Tm, { 1.0, -eps }, { T_store[n], xT } );
-            mmoc->step( Tp, vel, vel, prm.dt, 1 );
-            mmoc->step( Tm, vel, vel, prm.dt, 1 );
+            mmoc->step( Tp, vel, vel, prm.dt, 1, gl );
+            mmoc->step( Tm, vel, vel, prm.dt, 1, gl );
             linalg::lincomb( Tp, { 1.0, -1.0 }, { Tp, Tm } );
             const double fd_T = linalg::dot( Tp, vT ) / ( 2 * eps );
 
@@ -953,8 +1045,8 @@ int run( const Parameters& prm )
             linalg::lincomb( u_m, { 1.0, -e }, { vel, du } );
             linalg::assign( Tp, T_store[n] );
             linalg::assign( Tm, T_store[n] );
-            mmoc->step( Tp, u_p, u_p, prm.dt, 1 );
-            mmoc->step( Tm, u_m, u_m, prm.dt, 1 );
+            mmoc->step( Tp, u_p, u_p, prm.dt, 1, gl );
+            mmoc->step( Tm, u_m, u_m, prm.dt, 1, gl );
             linalg::lincomb( Tp, { 1.0, -1.0 }, { Tp, Tm } );
             const double fd_u = linalg::dot( Tp, vT ) / ( 2 * e );
 
@@ -964,6 +1056,65 @@ int run( const Parameters& prm )
             util::logroot << line;
         }
         util::logroot << "  (eps for u is relative: du is scaled to max|u^n|)\n";
+
+        if ( prm.check_layers )
+        {
+            // The u part again, with du (which velocity nodes move) or v (whose traces count) restricted to radial
+            // layers k counted from the surface (k = 0 the surface nodes). Both sides use the same du and v, so each
+            // row is an exact identity; the row that carries the mismatch locates it.
+            struct Case
+            {
+                const char* name;
+                int         du_lo, du_hi, v_lo, v_hi;
+            };
+            const int  K       = 1 << 20;
+            const Case cases[] = { { "all / all", 0, K, 0, K },
+                                   { "du k=0 (surface nodes)", 0, 0, 0, K },
+                                   { "du k=1", 1, 1, 0, K },
+                                   { "du k=2", 2, 2, 0, K },
+                                   { "du k>=3", 3, K, 0, K },
+                                   { "v k=1 (top interior layer)", 0, K, 1, 1 },
+                                   { "v k=2", 0, K, 2, 2 },
+                                   { "v k>=3", 0, K, 3, K },
+                                   { "v k=1, du k=0", 0, 0, 1, 1 },
+                                   { "v k=1, du k=1", 1, 1, 1, 1 } };
+            VectorW1Vec< Real >    duc( "duc", dom, owner[vl] );
+            VectorW1Scalar< Real > vc( "vc", dom, owner[vl] );
+            util::logroot << "MMOC step adjoint check, u part by layers (k from the surface; v zeroed on the "
+                             "boundary in every row):\n";
+            util::logroot << "  case                          <du, u_bar>         FD eps=1e-4         FD eps=1e-5   "
+                             "      FD eps=1e-6         rel. err (1e-5)\n";
+            for ( const auto& c : cases )
+            {
+                linalg::assign( duc, du );
+                keep_layers( dom, duc.grid_data(), c.du_lo, c.du_hi, 3 );
+                linalg::assign( vc, vT );
+                zero_on_boundary( vc, bmask[vl] );
+                keep_layers( dom, vc.grid_data(), c.v_lo, c.v_hi, 1 );
+
+                mmoc->step_adjoint( T_store[n], vel, vel, prm.dt, 1, vc, Tb, &ub, &ub, gl );
+                const double ga = linalg::dot( duc, ub );
+                double       fd[3];
+                const double sc = kernels::common::max_vector_magnitude( vel.grid_data() ) /
+                                  kernels::common::max_vector_magnitude( du.grid_data() );
+                for ( int i = 0; i < 3; ++i )
+                {
+                    const double e = std::pow( 10.0, -4 - i ) * sc;
+                    linalg::lincomb( u_p, { 1.0, e }, { vel, duc } );
+                    linalg::lincomb( u_m, { 1.0, -e }, { vel, duc } );
+                    linalg::assign( Tp, T_store[n] );
+                    linalg::assign( Tm, T_store[n] );
+                    mmoc->step( Tp, u_p, u_p, prm.dt, 1, gl );
+                    mmoc->step( Tm, u_m, u_m, prm.dt, 1, gl );
+                    linalg::lincomb( Tp, { 1.0, -1.0 }, { Tp, Tm } );
+                    fd[i] = linalg::dot( Tp, vc ) / ( 2 * e );
+                }
+                char line[256];
+                std::snprintf( line, sizeof( line ), "  %-28s  %+.10e   %+.10e   %+.10e   %+.10e   %.3e\n", c.name, ga,
+                               fd[0], fd[1], fd[2], std::abs( fd[1] - ga ) / std::max( std::abs( fd[1] ), 1e-300 ) );
+                util::logroot << line;
+            }
+        }
     }
 
     // 3) adjoint: lambda^N = M (T^N - T_obs), then N transposed steps backward through the stored velocities
@@ -988,6 +1139,32 @@ int run( const Parameters& prm )
                       << " escaped node evaluations over all steps (their foot-point derivative is dropped)\n";
 
     perturbation( dom, coords[vl], radii[vl], dT, prm.r_min, prm.r_max );
+    {
+        // Range of T^0 on the interior nodes: the MMOC global clamp bounds are min/max T, which only stay fixed
+        // under T^0 + h dT if they sit on Dirichlet nodes (or dT vanishes where T^0 is extremal).
+        VectorW1Scalar< Real > Ti( "T0_interior", dom, owner[vl] );
+        linalg::assign( Ti, T0 );
+        kernels::common::assign_masked_else_keep_old( Ti.grid_data(), Real( 0.5 ), bmask[vl], BOUNDARY );
+        util::logroot << "T^0 interior range [" << linalg::min_entry( Ti ) << ", " << linalg::max_entry( Ti )
+                      << "] (Dirichlet values 0 and 1)\n";
+        if ( prm.clamp_initial )
+        {
+            // dT <- (clamp(T^0 + h0 dT, 0, 1) - T^0) / h0. With T^0 in [0, 1], T^0 + h dT (h <= h0) is a convex
+            // combination of two states in [0, 1], so no perturbed start leaves the Dirichlet range.
+            VectorW1Scalar< Real > Tc( "T0_clamped", dom, owner[vl] );
+            linalg::lincomb( Tc, { 1.0, prm.h0 }, { T0, dT } );
+            clamp_entries( dom, Tc, Real( 0 ), Real( 1 ) );
+            linalg::lincomb( dT, { 1.0 / prm.h0, -1.0 / prm.h0 }, { Tc, T0 } );
+            util::logroot << "dT <- (clamp(T0 + h0 dT, 0, 1) - T0) / h0\n";
+        }
+        if ( prm.dT_weight )
+        {
+            // dT <- dT * max(0, 4 T^0 (1 - T^0)): zero where T^0 is at or beyond the Dirichlet range, so that
+            // T^0 + h dT does not move the global min/max (for h < 1/4).
+            weight_by_range( dom, T0, dT );
+            util::logroot << "dT weighted by max(0, 4 T0 (1 - T0))\n";
+        }
+    }
     const double gdT = linalg::dot( lam, dT );
     dump( "dT", dT );
     dump_dual( "gradient", lam );
@@ -1121,6 +1298,21 @@ int main( int argc, char** argv )
     util::add_option_with_default( app, "--ic-lon-offset", prm.ic_lon_offset,
                                    "Rotate the initial temperature about z by this many degrees (0 keeps its mirror "
                                    "planes on the meridional diamond seams)." );
+    util::add_option_with_default( app, "--clamp-initial", prm.clamp_initial,
+                                   "1: clamp T^0 to [0, 1] and replace dT by (clamp(T^0 + h0 dT, 0, 1) - T^0) / h0, so no "
+                                   "perturbed start leaves [0, 1] and the MMOC global range stays fixed." );
+    util::add_option_with_default( app, "--dT-weight", prm.dT_weight,
+                                   "1: multiply the Taylor direction dT by max(0, 4 T0 (1 - T0)), so that it vanishes "
+                                   "where T0 is at or beyond the Dirichlet range." );
+    util::add_option_with_default( app, "--mmoc-global-limiter", prm.mmoc_global_limiter,
+                                   "1: clip MMOC values to the global range of T^n; 0: off (the step is then linear "
+                                   "in T)." );
+    util::add_option_with_default( app, "--check-stokes-adjoint", prm.check_stokes_adj,
+                                   "1: dot-product test <S(x), w> = <x, S^T w> of the Stokes map T -> u and the "
+                                   "adjoint Stokes feedback, and the spread of repeated identical solves." );
+    util::add_option_with_default( app, "--check-layers", prm.check_layers,
+                                   "With --check-mmoc-adjoint 1: repeat the u part with du or v restricted to radial "
+                                   "layers counted from the surface (needs --rad-sdr 0)." );
     util::add_option_with_default( app, "--check-mmoc-adjoint", prm.check_mmoc_adj,
                                    "1: finite-difference check of the MMOC step adjoint before the adjoint run." );
     util::add_option_with_default( app, "--mmoc-interp-width", prm.mmoc_interp_w,
